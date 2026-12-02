@@ -15,6 +15,8 @@ describe("packaging", () => {
     // Synthetic test origin only; H1 has not selected a future production host.
     ["https://scope-test.invalid/", "https://scope-test.invalid/mcp"],
     ["http://localhost:3000", "http://localhost:3000/mcp"],
+    // Exercise every escaped character so a configured value cannot become markup.
+    ["https://scope-test.invalid/<svg onload=\"alert(1)\">&'", "https://scope-test.invalid/&lt;svg onload=&quot;alert(1)&quot;&gt;&amp;&#39;/mcp"],
   ])("renders the configured Grok support address for %s", async (baseUrl, expected) => {
     const app = express();
     installPublicPages(app, baseUrl, "", "");
