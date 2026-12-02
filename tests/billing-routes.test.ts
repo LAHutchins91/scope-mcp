@@ -22,6 +22,7 @@ afterEach(async () => {
 async function fixture(options: {
   authFailure?: boolean;
   providerFailure?: boolean;
+  providerStatus?: 402;
   customer?: string | null;
   config?: Partial<Pick<ScopeDeps, "stripeSecretKey" | "stripePriceMonthly" | "stripePriceYearly">>;
 } = {}) {
@@ -44,7 +45,10 @@ async function fixture(options: {
     }
     providerCalls.push({ path: url.pathname, form: new URLSearchParams(String(init.body)) });
     if (options.providerFailure) throw new Error(upstreamError);
-    return Response.json({ id: "fake_session", url: "https://provider-fixture.invalid/session", private: "fake_private_field" });
+    return Response.json(
+      { id: "fake_session", url: "https://provider-fixture.invalid/session", private: "fake_private_field" },
+      { status: options.providerStatus ?? 200 }
+    );
   });
   const deps: ScopeDeps = {
     appBaseUrl: baseUrl,
@@ -154,5 +158,35 @@ describe("isolated billing route authorization", () => {
     // The deliberately failing fake is called once; no real provider is contacted.
     expect(test.fetchImpl).toHaveBeenCalledTimes(1);
     expect(test.providerCalls).toHaveLength(1);
+  });
+
+  it.each<Route>(["checkout", "portal"])("sanitizes an isolated %s non-OK response", async (route) => {
+    await validControl(route);
+    const test = await fixture({ providerStatus: 402 });
+    const response = await test.post(route);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: errors[route] });
+    expect(test.authenticate).toHaveBeenCalledTimes(1);
+    expect(test.getProfile.mock.calls).toEqual([[userId]]);
+    // Valid JSON with a session-shaped body ensures status checking is exercised.
+    expect(test.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(test.providerCalls).toHaveLength(1);
+  });
+
+  it("uses the authenticated email when checkout has no stored customer", async () => {
+    const test = await fixture({ customer: null });
+    const response = await test.post("checkout");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ id: "fake_session", url: "https://provider-fixture.invalid/session" });
+    expect(test.authenticate).toHaveBeenCalledTimes(1);
+    expect(test.getProfile.mock.calls).toEqual([[userId]]);
+    expect(test.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(test.providerCalls).toHaveLength(1);
+    const call = test.providerCalls[0];
+    expect(call.path).toBe("/v1/checkout/sessions");
+    expect(call.form.get("customer_email")).toBe("owner@example.invalid");
+    expect(call.form.has("customer")).toBe(false);
+    expect(call.form.get("metadata[scope_user_id]")).toBe(userId);
+    expect(call.form.toString()).not.toContain("attacker");
   });
 });

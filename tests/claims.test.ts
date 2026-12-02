@@ -68,6 +68,6 @@ describe("MCP claims", () => {
     const claims = validClaims();
     const valid = token(claims);
     expect(validate(valid)).toEqual(claims);
-    expect(() => validate(malformed(valid))).toThrow();
+    expect(() => validate(malformed(valid))).toThrow("Invalid connection");
   });
 });
