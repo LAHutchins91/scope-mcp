@@ -31,6 +31,7 @@ function revisionedRpc(initiallyEmpty = false) {
     load?: (actor: Actor) => Promise<void>;
     save?: (actor: Actor) => Promise<void>;
     saved?: (actor: Actor) => void;
+    saveResponse?: () => Response;
     forceConflict?: boolean;
   } = {};
   vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => {
@@ -48,6 +49,7 @@ function revisionedRpc(initiallyEmpty = false) {
     }
     expect(parsed.pathname).toBe("/rest/v1/rpc/scope_store_save");
     await hooks.save?.(actor);
+    if (hooks.saveResponse) return hooks.saveResponse();
     const ok = !hooks.forceConflict && body.p_expected_revision === (row?.revision ?? 0);
     saves.push({ actor, doc: structuredClone(body.p_doc), expected: body.p_expected_revision, ok });
     if (!ok) return Response.json({ ok: false, conflict: true });
@@ -85,7 +87,7 @@ function forceRace(rpc: Rpc, interleaving: Interleaving) {
   rpc.hooks.saved = (actor) => { if (actor === "a") aSaved.resolve(); };
 }
 
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("Supabase store concurrent mutations", () => {
   for (const interleaving of ["A commits before B receives its stale read", "both saves start at the same revision"] as const) {
@@ -171,11 +173,40 @@ describe("Supabase store concurrent mutations", () => {
     expect(rpc.snapshot()!.doc.profiles.user.subscriptionStatus).toBe("trialing");
   });
 
-  it("does not retry an ambiguous transport failure", async () => {
+  it.each([
+    { random: 0, delays: [3, 5, 10, 20, 40, 50, 50] },
+    { random: 0.999, delays: [5, 10, 20, 40, 80, 100, 100] }
+  ])("waits for bounded proportional jitter before retrying (random=$random)", async ({ random, delays }) => {
+    vi.useFakeTimers();
+    const randomSource = vi.spyOn(Math, "random").mockReturnValue(random);
+    const rpc = revisionedRpc();
+    rpc.hooks.forceConflict = true;
+    const outcome = rpc.a.updateProfile("user", { subscriptionStatus: "active" })
+      .then(() => null, (error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rpc.saves).toHaveLength(1);
+    for (const [index, delay] of delays.entries()) {
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(rpc.saves).toHaveLength(index + 1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rpc.saves).toHaveLength(index + 2);
+    }
+    expect(await outcome).toEqual(new ScopeUserError("Scope data could not be saved."));
+    expect(randomSource).toHaveBeenCalledTimes(7);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["transport", "invalid JSON"])("sanitizes an ambiguous %s failure without retrying", async (failure) => {
     const rpc = revisionedRpc();
     let attempts = 0;
-    rpc.hooks.save = async () => { attempts++; throw new Error("connection lost"); };
-    await expect(rpc.a.updateProfile("user", { subscriptionStatus: "active" })).rejects.toThrow();
+    rpc.hooks.save = async () => {
+      attempts++;
+      if (failure === "transport") throw new Error("synthetic-private-error-detail");
+    };
+    if (failure === "invalid JSON") rpc.hooks.saveResponse = () => new Response("synthetic-private-error-detail");
+    await expect(rpc.a.updateProfile("user", { subscriptionStatus: "active" }))
+      .rejects.toEqual(new ScopeUserError("Scope data could not be saved."));
     expect(attempts).toBe(1);
     expect(rpc.snapshot()!.doc.profiles).toEqual({});
   });

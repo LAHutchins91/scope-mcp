@@ -272,16 +272,22 @@ function createSupabaseBackend(opts: { supabaseUrl: string; serviceRoleKey: stri
       }
     },
     async save(data, expectedRevision) {
-      const response = await fetch(saveUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ p_id: "main", p_doc: data, p_expected_revision: expectedRevision })
-      });
-      if (!response.ok) throw new ScopeUserError("Scope data could not be saved.");
-      const result = (await response.json()) as { ok?: boolean; conflict?: boolean; revision?: number };
-      if (result?.ok === true) return { ok: true };
-      if (result?.conflict === true) return { conflict: true };
-      throw new ScopeUserError("Scope data could not be saved.");
+      try {
+        const response = await fetch(saveUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ p_id: "main", p_doc: data, p_expected_revision: expectedRevision })
+        });
+        if (!response.ok) throw new ScopeUserError("Scope data could not be saved.");
+        const result = (await response.json()) as { ok?: boolean; conflict?: boolean; revision?: number };
+        if (result?.ok === true) return { ok: true };
+        if (result?.conflict === true) return { conflict: true };
+        throw new ScopeUserError("Scope data could not be saved.");
+      } catch {
+        // A lost response may follow a committed save. Do not expose transport
+        // details or turn an unknown outcome into an automatic conflict retry.
+        throw new ScopeUserError("Scope data could not be saved.");
+      }
     }
   };
 }
@@ -432,7 +438,9 @@ export function createPersistedScopeStore(backend: StoreBackend): ScopeStore {
         const saved = await backend.save(data, revision);
         if ("ok" in saved) return structuredClone(result);
         if (attempt < maxAttempts - 1) {
-          const delayMs = Math.min(5 * 2 ** attempt, 100) + Math.floor(Math.random() * 5);
+          const ceilingMs = Math.min(5 * 2 ** attempt, 100);
+          const floorMs = Math.ceil(ceilingMs / 2);
+          const delayMs = floorMs + Math.floor(Math.random() * (ceilingMs - floorMs + 1));
           await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
         }
       }

@@ -5,7 +5,7 @@ import { mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Express, Request } from "express";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PRO_REQUIRED, SIGN_IN_REQUIRED } from "../src/access.js";
 import scopeApp, { createApp, type ScopeDeps } from "../src/app.js";
 import { protectedResourceMetadata } from "../src/plugin-auth.js";
@@ -15,6 +15,7 @@ import { SCOPE_TOOL_NAMES } from "../src/scope-tools.js";
 const servers: Server[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve, reject) => {
     server.close((error) => error ? reject(error) : resolve());
   })));
@@ -243,6 +244,38 @@ describe("HTTP MCP", () => {
 
     const health = await fetch(`${url}/health`);
     expect(await health.json()).toMatchObject({ ok: true, service: "scope", oauthConfigured: true, billingConfigured: true });
+  });
+
+  it.each(["customer.subscription.updated", "checkout.session.completed"])("returns a safe retryable failure when %s cannot save", async (type) => {
+    const options = await deps();
+    const save = vi.spyOn(options.store, "updateProfile").mockRejectedValueOnce(new Error("synthetic-private-store-detail"));
+    const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
+    const url = await listen(createApp(options));
+    const payload = JSON.stringify({ type, data: { object: {
+      id: "sub_fixture", customer: "cus_fixture", subscription: "sub_fixture", status: "active",
+      success_url: `${options.appBaseUrl}/?checkout=success`,
+      items: { data: [{ price: options.stripePriceMonthly }] }, metadata: { scope_user_id: "user-1" }
+    } } });
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = crypto.createHmac("sha256", options.stripeWebhookSecret).update(`${timestamp}.${payload}`).digest("hex");
+    const send = (signatureValue: string) => fetch(`${url}/billing/webhook`, {
+      method: "POST", headers: { "content-type": "application/json", "stripe-signature": `t=${timestamp},v1=${signatureValue}` }, body: payload
+    });
+    const invalid = await send("0".repeat(signature.length));
+    expect(invalid.status).toBe(400);
+    expect(save).not.toHaveBeenCalled();
+    expect(diagnostic).not.toHaveBeenCalled();
+    const failed = await send(signature);
+    expect(failed.status).toBe(503);
+    expect(await failed.text()).toBe("Webhook could not be processed");
+    expect(diagnostic.mock.calls).toEqual([["Scope webhook store update failed."]]);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect((await options.store.getProfile("user-1")).subscriptionStatus).toBe("none");
+    const retried = await send(signature);
+    expect(retried.status).toBe(200);
+    expect(await retried.json()).toEqual({ received: true });
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(diagnostic).toHaveBeenCalledTimes(1);
   });
 
   it("serves the OpenAI domain challenge as plain text and a Continuity-grade privacy page", async () => {
