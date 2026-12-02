@@ -28,12 +28,17 @@ afterEach(() => {
 
 function deferred<T>() {
   let done!: (value: T) => void;
+  let fail!: (error: Error) => void;
   let settled = false;
-  const promise = new Promise<T>((resolve) => { done = resolve; });
+  const promise = new Promise<T>((resolve, reject) => { done = resolve; fail = reject; });
   return { promise, get settled() { return settled; }, resolve(value: T) {
     if (settled) throw new Error("Fixture promise resolved twice");
     settled = true;
     done(value);
+  }, reject(error: Error) {
+    if (settled) throw new Error("Fixture promise settled twice");
+    settled = true;
+    fail(error);
   } };
 }
 
@@ -55,7 +60,7 @@ type Session = { access_token: string } | null;
 type AccountBody = { email: string; subscriptionStatus: string; access: boolean };
 type AccountResponse = { ok: boolean; json: () => Promise<AccountBody> };
 
-function fixture(options: { saved?: string; storageFailure?: "get" | "remove" } = {}) {
+function fixture(options: { saved?: string; storageFailure?: "get" | "remove"; signOut?: "deferred" | "throw" } = {}) {
   const unexpected: string[] = [];
   function forbidden(name: string): never { unexpected.push(name); throw new Error(`Unexpected fixture operation: ${name}`); }
   const elements = new Map<string, ElementFixture>();
@@ -92,10 +97,19 @@ function fixture(options: { saved?: string; storageFailure?: "get" | "remove" } 
     if (authCallback) forbidden("second auth callback registration");
     authCallback = callback;
   });
+  const signOutError = new Error("Synthetic private sign-out detail");
+  const signOutResults: Array<ReturnType<typeof deferred<{ error?: Error }>>> = [];
+  const signOut = vi.fn((..._args: unknown[]) => {
+    if (!options.signOut) return forbidden("sign-out");
+    if (options.signOut === "throw") throw signOutError;
+    const result = deferred<{ error?: Error }>();
+    signOutResults.push(result);
+    return result.promise;
+  });
   const client = { auth: {
     getSession, onAuthStateChange,
     signInWithOAuth: () => forbidden("provider sign-in"),
-    signOut: () => forbidden("sign-out"),
+    signOut,
     oauth: new Proxy({}, { get: (_target, key) => forbidden(`OAuth ${String(key)}`) })
   } };
   const createClient = vi.fn(() => client);
@@ -109,7 +123,10 @@ function fixture(options: { saved?: string; storageFailure?: "get" | "remove" } 
   });
   const assign = vi.fn((_url: string) => {});
   const location = { search: "", assign, reload: () => forbidden("reload") };
-  Object.defineProperty(location, "href", { set: () => forbidden("location.href") });
+  const setHref = vi.fn((value: string) => {
+    if (!options.signOut || value !== "/") return forbidden(`location.href ${value}`);
+  });
+  Object.defineProperty(location, "href", { set: setHref });
   const context = createContext({
     URLSearchParams, Date: { now: () => now },
     document: {
@@ -159,9 +176,10 @@ function fixture(options: { saved?: string; storageFailure?: "get" | "remove" } 
   fixtureChecks.push(() => {
     expect(unexpected).toEqual([]);
     expect(initial.settled).toBe(true);
-    for (const pending of [...accounts, ...bodies]) expect(pending.settled).toBe(true);
+    for (const pending of [...accounts, ...bodies, ...signOutResults]) expect(pending.settled).toBe(true);
   });
-  return { element, storage, getItem, removeItem, initial, resolveInitial, emit, assign, fetchAccount, accounts, completeAccount };
+  return { element, storage, getItem, removeItem, initial, resolveInitial, emit, assign, fetchAccount, accounts, completeAccount,
+    signOut, signOutError, signOutResults, setHref };
 }
 
 async function settleUntil(observed: () => boolean) {
@@ -270,5 +288,67 @@ describe("isolated emitted saved sign-in return", () => {
     expect(test.removeItem).toHaveBeenCalledExactlyOnceWith(storageKey);
     expect(test.fetchAccount).toHaveBeenCalledTimes(2);
     expect(test.storage.has(storageKey)).toBe(false);
+  });
+});
+
+describe("isolated emitted landing sign-out characterization", () => {
+  it.each(["success", "returned", "rejected", "thrown"] as const)("characterizes a %s landing sign-out result", async (outcome) => {
+    const test = fixture({ signOut: outcome === "thrown" ? "throw" : "deferred" });
+    test.resolveInitial(firstToken);
+    await settleUntil(() => test.accounts.length === 1);
+    await test.completeAccount(0, firstToken);
+    expect(test.element("account").hidden).toBe(false);
+    expect(test.element("signOut").disabled).toBe(false);
+    const handler = test.element("signOut").onclick;
+    if (!handler) throw new Error("Missing actual landing sign-out handler");
+    // Attach both outcomes immediately: the current async DOM handler does not catch rejection.
+    const completion = (handler.call(test.element("signOut")) as Promise<void>).then(
+      () => ({ error: undefined }),
+      (error: unknown) => ({ error })
+    );
+    expect(test.signOut.mock.calls).toEqual([[]]);
+    expect(test.element("signOut").disabled).toBe(false);
+    expect(test.setHref).not.toHaveBeenCalled();
+    expect(test.element("account").hidden).toBe(false);
+    expect(test.element("signedOut").hidden).toBe(true);
+    expect(test.element("plans").hidden).toBe(true);
+    expect(test.element("message").textContent).toBe("");
+    expect(test.signOutResults).toHaveLength(outcome === "thrown" ? 0 : 1);
+    if (outcome === "rejected") test.signOutResults[0].reject(test.signOutError);
+    else if (outcome !== "thrown") test.signOutResults[0].resolve(outcome === "returned" ? { error: test.signOutError } : {});
+    const observed = await completion;
+    const rejected = outcome === "rejected" || outcome === "thrown";
+    expect(observed.error).toBe(rejected ? test.signOutError : undefined);
+    expect(test.signOut.mock.calls).toEqual([[]]);
+    expect(test.element("signOut").disabled).toBe(false);
+    expect(test.element("message").textContent).toBe("");
+    if (rejected) {
+      // Current behavior: no local sign-out/navigation or visible failure handling.
+      expect(test.setHref).not.toHaveBeenCalled();
+      expect(test.element("account").hidden).toBe(false);
+      expect(test.element("signedOut").hidden).toBe(true);
+      expect(test.element("plans").hidden).toBe(true);
+    } else {
+      // Current behavior also takes this path for a resolved result carrying an error.
+      expect(test.setHref).toHaveBeenCalledExactlyOnceWith("/");
+      expect(test.element("account").hidden).toBe(true);
+      expect(test.element("signedOut").hidden).toBe(false);
+      expect(test.element("plans").hidden).toBe(false);
+    }
+    expect(test.fetchAccount).toHaveBeenCalledTimes(1);
+    const refresh = test.element("refresh").onclick;
+    if (!refresh) throw new Error("Missing actual refresh handler");
+    refresh.call(test.element("refresh"));
+    // Probe the current local token through the real refresh handler, not fixture state.
+    if (rejected) {
+      expect(test.fetchAccount).toHaveBeenCalledTimes(2);
+      await test.completeAccount(1, firstToken);
+    } else {
+      expect(test.fetchAccount).toHaveBeenCalledTimes(1);
+    }
+    expect(test.assign).not.toHaveBeenCalled();
+    expect(test.getItem).toHaveBeenCalledExactlyOnceWith(storageKey);
+    expect(test.removeItem).not.toHaveBeenCalled();
+    expect(test.storage.size).toBe(0);
   });
 });
