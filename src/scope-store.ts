@@ -200,8 +200,8 @@ function emptyData(): FileData {
 
 
 type StoreBackend = {
-  load(): Promise<FileData>;
-  save(data: FileData): Promise<void>;
+  load(): Promise<{ doc: FileData; revision: number }>;
+  save(data: FileData, expectedRevision: number): Promise<{ ok: true } | { conflict: true }>;
 };
 
 function createFileBackend(filePath: string): StoreBackend {
@@ -209,14 +209,14 @@ function createFileBackend(filePath: string): StoreBackend {
     async load() {
       try {
         const text = await readFile(filePath, "utf8");
-        if (!text.trim()) return emptyData();
+        if (!text.trim()) return { doc: emptyData(), revision: 0 };
         const parsed = JSON.parse(text) as FileData;
         if (parsed.version !== 1 || !parsed.profiles || !parsed.engagements || !Array.isArray(parsed.supportRequests)) {
           throw new ScopeUserError("Scope data could not be read.");
         }
-        return parsed;
+        return { doc: parsed, revision: 0 };
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyData();
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return { doc: emptyData(), revision: 0 };
         if (error instanceof ScopeUserError) throw error;
         throw new ScopeUserError("Scope data could not be read.");
       }
@@ -226,6 +226,8 @@ function createFileBackend(filePath: string): StoreBackend {
       const tmp = path.join(path.dirname(filePath), `.${path.basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
       await writeFile(tmp, JSON.stringify(data), "utf8");
       await rename(tmp, filePath);
+      // The local file backend still has no cross-instance compare-and-swap.
+      return { ok: true };
     }
   };
 }
@@ -263,28 +265,22 @@ function createSupabaseBackend(opts: { supabaseUrl: string; serviceRoleKey: stri
     async load() {
       try {
         const row = await loadRow();
-        return row ? row.doc : emptyData();
+        return row ?? { doc: emptyData(), revision: 0 };
       } catch (error) {
         if (error instanceof ScopeUserError) throw error;
         throw new ScopeUserError("Scope data could not be read.");
       }
     },
-    async save(data) {
-      const maxAttempts = 8;
-      for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const existing = await loadRow();
-        const expected = existing ? existing.revision : 0;
-        const response = await fetch(saveUrl, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ p_id: "main", p_doc: data, p_expected_revision: expected })
-        });
-        if (!response.ok) throw new ScopeUserError("Scope data could not be saved.");
-        const result = (await response.json()) as { ok?: boolean; conflict?: boolean; revision?: number };
-        if (result && result.ok) return;
-        if (result && result.conflict) continue;
-        throw new ScopeUserError("Scope data could not be saved.");
-      }
+    async save(data, expectedRevision) {
+      const response = await fetch(saveUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ p_id: "main", p_doc: data, p_expected_revision: expectedRevision })
+      });
+      if (!response.ok) throw new ScopeUserError("Scope data could not be saved.");
+      const result = (await response.json()) as { ok?: boolean; conflict?: boolean; revision?: number };
+      if (result?.ok === true) return { ok: true };
+      if (result?.conflict === true) return { conflict: true };
       throw new ScopeUserError("Scope data could not be saved.");
     }
   };
@@ -423,20 +419,24 @@ function findItem(engagement: Engagement, scopeItemId: string): ScopeItem {
 export function createPersistedScopeStore(backend: StoreBackend): ScopeStore {
   let chain: Promise<void> = Promise.resolve();
 
-  async function read(): Promise<FileData> {
-    return backend.load();
-  }
-
-  async function write(data: FileData): Promise<void> {
-    await backend.save(data);
-  }
-
   function enqueue<T>(fn: (data: FileData) => T, persist: boolean): Promise<T> {
     const run = chain.then(async () => {
-      const data = await read();
-      const result = fn(data);
-      if (persist) await write(data);
-      return structuredClone(result);
+      const maxAttempts = 8;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const { doc, revision } = await backend.load();
+        const data = structuredClone(doc);
+        // Re-run the complete mutation, including its refusals and validation,
+        // against the same snapshot whose revision is used for the save.
+        const result = fn(data);
+        if (!persist) return structuredClone(result);
+        const saved = await backend.save(data, revision);
+        if ("ok" in saved) return structuredClone(result);
+        if (attempt < maxAttempts - 1) {
+          const delayMs = Math.min(5 * 2 ** attempt, 100) + Math.floor(Math.random() * 5);
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        }
+      }
+      throw new ScopeUserError("Scope data could not be saved.");
     });
     chain = run.then(() => undefined, () => undefined);
     return run;
