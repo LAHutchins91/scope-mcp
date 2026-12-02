@@ -5,6 +5,22 @@ export { TRIAL_PERIOD_DAYS };
 
 export type StripeEvent = { id?: unknown; type: string; data: { object: Record<string, unknown> } };
 
+const WEBHOOK_DIAGNOSTIC_TYPES = new Set([
+  "checkout.session.completed",
+  "customer.subscription.created",
+  "customer.subscription.updated",
+  "customer.subscription.deleted"
+]);
+
+// Keep the diagnostic safe independently of the webhook's routing conditions.
+export function webhookStoreFailureDiagnostic(event: { id?: unknown; type?: unknown }): string {
+  const eventId = typeof event.id === "string" && /^evt_[A-Za-z0-9_]{1,128}$/.test(event.id)
+    ? event.id : "unavailable";
+  const eventType = typeof event.type === "string" && WEBHOOK_DIAGNOSTIC_TYPES.has(event.type)
+    ? event.type : "unavailable";
+  return `Scope webhook store update failed. event_id=${eventId} event_type=${eventType}`;
+}
+
 export function readStripeEvent(rawBody: Buffer, signatureHeader: string, secret: string): StripeEvent {
   const fields = signatureHeader.split(",").map((part) => part.trim());
   const timestamp = fields.find((part) => part.startsWith("t="))?.slice(2);

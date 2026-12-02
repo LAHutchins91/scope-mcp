@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import { PRO_REQUIRED, PUBLIC_MCP_METHODS, SIGN_IN_REQUIRED, hasScopeAccess } from "./access.js";
-import { checkoutForm, readStripeEvent, scopeUserId, stripePost, subscriptionPatch } from "./billing.js";
+import { checkoutForm, readStripeEvent, scopeUserId, stripePost, subscriptionPatch, webhookStoreFailureDiagnostic } from "./billing.js";
 import { MCP_CORS_HEADERS, mcpBrowserOriginAllowed } from "./mcp-clients.js";
 import { validateMcpClaims } from "./mcp-claims.js";
 import { installPluginAuth } from "./plugin-auth.js";
@@ -142,11 +142,7 @@ export function createApp(deps: ScopeDeps): Express {
         try {
           await deps.store.updateProfile(userId, patch);
         } catch {
-          // Only event identity is diagnostic; never log the payload or error.
-          const eventId = typeof event.id === "string" && /^evt_[A-Za-z0-9_]{1,128}$/.test(event.id)
-            ? event.id : "unavailable";
-          // This branch only handles the exact event types selected above.
-          console.error(`Scope webhook store update failed. event_id=${eventId} event_type=${event.type}`);
+          console.error(webhookStoreFailureDiagnostic(event));
           return res.status(503).send("Webhook could not be processed");
         }
       }
