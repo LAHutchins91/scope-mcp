@@ -5,6 +5,7 @@ export { TRIAL_PERIOD_DAYS };
 
 export type StripeEvent = { id?: unknown; type: string; data: { object: Record<string, unknown> } };
 
+// Keep in sync with the exact handled event types in createApp's /billing/webhook route (src/app.ts).
 const WEBHOOK_DIAGNOSTIC_TYPES = new Set([
   "checkout.session.completed",
   "customer.subscription.created",
