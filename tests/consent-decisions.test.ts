@@ -317,7 +317,7 @@ describe("isolated emitted sign-in controls", () => {
     expectSignedOutNoDownstream(test);
   });
 
-  it.each(["success", "returned", "rejected"] as const)("handles a %s password response with current clearing behavior", async (outcome) => {
+  it.each(["success", "returned", "rejected"] as const)("clears a %s password attempt while preserving email and generic failure text", async (outcome) => {
     const test = await fixture({ signedIn: false, action: "password" });
     test.element("loginEmail").value = "synthetic@example.invalid";
     test.element("loginPassword").value = "synthetic-not-a-real-password";
@@ -332,14 +332,61 @@ describe("isolated emitted sign-in controls", () => {
     if (outcome === "rejected") test.actionResults[0].reject(new Error("Synthetic password transport refusal"));
     else test.actionResults[0].resolve(outcome === "returned" ? { error: new Error("Synthetic provider detail") } : {});
     await settleUntil(() => outcome === "success" ? test.reload.mock.calls.length === 1 : !test.passwordButton.disabled);
-    // Characterization only: a rejected promise skips the existing post-await clear.
-    expect(test.element("loginPassword").value).toBe(outcome === "rejected" ? "synthetic-not-a-real-password" : "");
-    expect(test.element("error").textContent).toBe(outcome === "success" ? "" : outcome === "returned"
-      ? "Email sign-in failed. Check the account and try again." : "Synthetic password transport refusal");
+    expect(test.element("loginPassword").value).toBe("");
+    expect(test.element("loginEmail").value).toBe("synthetic@example.invalid");
+    expect(test.element("error").textContent).toBe(outcome === "success" ? ""
+      : "Email sign-in failed. Check the account and try again.");
     expect(test.reload).toHaveBeenCalledTimes(outcome === "success" ? 1 : 0);
     expect(test.passwordButton.disabled).toBe(outcome === "success");
     expect(test.signInWithPassword).toHaveBeenCalledTimes(1);
     expect(test.preventDefault).toHaveBeenCalledTimes(1);
+    expect(test.setItem).not.toHaveBeenCalled();
+    expect(test.signInWithOAuth).not.toHaveBeenCalled();
+    expect(test.signOut).not.toHaveBeenCalled();
+    expect(test.assign).not.toHaveBeenCalled();
+    expectSignedOutNoDownstream(test);
+  });
+
+  it.each(["returned", "rejected"] as const)("allows one deliberate successful retry after a %s password failure", async (outcome) => {
+    const test = await fixture({ signedIn: false, action: "password" });
+    const email = "synthetic@example.invalid";
+    const genericError = "Email sign-in failed. Check the account and try again.";
+    test.element("loginEmail").value = email;
+    test.element("loginPassword").value = "synthetic-first-password";
+    expect(test.submitPassword()).toBe(true);
+    expect(test.passwordButton.disabled).toBe(true);
+    expect(test.submitPassword()).toBe(false);
+    expect(test.signInWithPassword).toHaveBeenCalledExactlyOnceWith({ email, password: "synthetic-first-password" });
+    expect(test.actionResults).toHaveLength(1);
+    if (outcome === "rejected") test.actionResults[0].reject(new Error("Synthetic private provider detail"));
+    else test.actionResults[0].resolve({ error: new Error("Synthetic private provider detail") });
+    await settleUntil(() => !test.passwordButton.disabled);
+    expect(test.element("loginPassword").value).toBe("");
+    expect(test.element("loginEmail").value).toBe(email);
+    expect(test.element("error").textContent).toBe(genericError);
+    expect(test.reload).not.toHaveBeenCalled();
+    expect(test.signInWithPassword).toHaveBeenCalledTimes(1);
+
+    test.element("loginPassword").value = "synthetic-retry-password";
+    expect(test.submitPassword()).toBe(true);
+    expect(test.passwordButton.disabled).toBe(true);
+    expect(test.submitPassword()).toBe(false);
+    expect(test.signInWithPassword).toHaveBeenNthCalledWith(2, { email, password: "synthetic-retry-password" });
+    expect(test.signInWithPassword).toHaveBeenCalledTimes(2);
+    expect(test.actionResults).toHaveLength(2);
+    expect(test.element("loginPassword").value).toBe("synthetic-retry-password");
+    expect(test.element("loginEmail").value).toBe(email);
+    expect(test.element("error").textContent).toBe(genericError);
+    expect(test.reload).not.toHaveBeenCalled();
+    test.actionResults[1].resolve({});
+    await settleUntil(() => test.reload.mock.calls.length === 1);
+    expect(test.element("loginPassword").value).toBe("");
+    expect(test.element("loginEmail").value).toBe(email);
+    expect(test.passwordButton.disabled).toBe(true);
+    expect(test.element("error").textContent).toBe(genericError);
+    expect(test.reload).toHaveBeenCalledTimes(1);
+    expect(test.preventDefault).toHaveBeenCalledTimes(2);
+    expect(test.signInWithPassword).toHaveBeenCalledTimes(2);
     expect(test.setItem).not.toHaveBeenCalled();
     expect(test.signInWithOAuth).not.toHaveBeenCalled();
     expect(test.signOut).not.toHaveBeenCalled();
