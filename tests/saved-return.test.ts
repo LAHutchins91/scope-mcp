@@ -155,23 +155,29 @@ function fixture(options: { saved?: string; storageFailure?: "get" | "remove"; s
     authCallback(token ? "SIGNED_IN" : "SIGNED_OUT", token ? { access_token: token } : null);
   }
   function resolveInitial(token: string | null) { initial.resolve({ data: { session: token ? { access_token: token } : null } }); }
-  async function completeAccount(index: number, token: string) {
+  async function beginAccount(index: number, token: string) {
     expect(fetchAccount.mock.calls[index]).toEqual(["/api/account", { headers: { Authorization: `Bearer ${token}` } }]);
     const body = deferred<AccountBody>();
     bodies.push(body);
     const json = vi.fn(() => body.promise);
     accounts[index].resolve({ ok: true, json });
     await settleUntil(() => json.mock.calls.length === 1);
-    body.resolve({ email: "synthetic@example.invalid", subscriptionStatus: "active", access: true });
+    return body;
+  }
+  async function finishAccountBody(body: ReturnType<typeof deferred<AccountBody>>, email = "synthetic@example.invalid") {
+    body.resolve({ email, subscriptionStatus: "active", access: true });
     // The script already awaits this specific body promise; its continuation runs first.
     await body.promise;
     await Promise.resolve();
-    expect(element("email").textContent).toBe("synthetic@example.invalid");
+    expect(element("email").textContent).toBe(email);
     expect(element("status").textContent).toBe("Scope Pro · Active");
     expect(element("account").hidden).toBe(false);
     expect(element("signedOut").hidden).toBe(true);
     expect(element("plans").hidden).toBe(true);
     expect(element("message").textContent).toBe("");
+  }
+  async function completeAccount(index: number, token: string, email = "synthetic@example.invalid") {
+    await finishAccountBody(await beginAccount(index, token), email);
   }
   fixtureChecks.push(() => {
     expect(unexpected).toEqual([]);
@@ -179,7 +185,7 @@ function fixture(options: { saved?: string; storageFailure?: "get" | "remove"; s
     for (const pending of [...accounts, ...bodies, ...signOutResults]) expect(pending.settled).toBe(true);
   });
   return { element, storage, getItem, removeItem, initial, resolveInitial, emit, assign, fetchAccount, accounts, completeAccount,
-    signOut, signOutError, signOutResults, setHref };
+    signOut, signOutError, signOutResults, setHref, beginAccount, finishAccountBody };
 }
 
 async function settleUntil(observed: () => boolean) {
@@ -350,5 +356,69 @@ describe("isolated emitted landing sign-out characterization", () => {
     expect(test.getItem).toHaveBeenCalledExactlyOnceWith(storageKey);
     expect(test.removeItem).not.toHaveBeenCalled();
     expect(test.storage.size).toBe(0);
+  });
+});
+
+describe("isolated emitted stale account response characterization", () => {
+  function expectSignedOut(test: ReturnType<typeof fixture>) {
+    expect(test.element("account").hidden).toBe(true);
+    expect(test.element("signedOut").hidden).toBe(false);
+    expect(test.element("plans").hidden).toBe(false);
+  }
+  function refresh(test: ReturnType<typeof fixture>) {
+    const handler = test.element("refresh").onclick;
+    if (!handler) throw new Error("Missing actual refresh handler");
+    handler.call(test.element("refresh"));
+  }
+  function expectNoNavigation(test: ReturnType<typeof fixture>) {
+    expect(test.assign).not.toHaveBeenCalled();
+    expect(test.setHref).not.toHaveBeenCalled();
+    expect(test.signOut).not.toHaveBeenCalled();
+    expect(test.removeItem).not.toHaveBeenCalled();
+    expect(test.storage.size).toBe(0);
+  }
+
+  it.each(["response", "body"] as const)("characterizes a late account %s reviving the display after sign-out", async (phase) => {
+    const test = fixture();
+    test.resolveInitial(firstToken);
+    await settleUntil(() => test.accounts.length === 1);
+    const pendingBody = phase === "body" ? await test.beginAccount(0, firstToken) : undefined;
+    test.emit(null);
+    expectSignedOut(test);
+    expect(test.fetchAccount).toHaveBeenCalledTimes(1);
+    expect(test.element("message").textContent).toBe("");
+    if (pendingBody) await test.finishAccountBody(pendingBody, "earlier-session@example.invalid");
+    else await test.completeAccount(0, firstToken, "earlier-session@example.invalid");
+    // Current behavior: obsolete data restores signed-in visibility without restoring the token.
+    expect(test.element("email").textContent).toBe("earlier-session@example.invalid");
+    expect(test.element("account").hidden).toBe(false);
+    expect(test.element("signedOut").hidden).toBe(true);
+    expect(test.element("plans").hidden).toBe(true);
+    refresh(test);
+    expect(test.fetchAccount).toHaveBeenCalledTimes(1);
+    expect(test.getItem).toHaveBeenCalledExactlyOnceWith(storageKey);
+    expectNoNavigation(test);
+  });
+
+  it("characterizes an older account response overwriting a newer session display", async () => {
+    const test = fixture();
+    test.resolveInitial(firstToken);
+    await settleUntil(() => test.accounts.length === 1);
+    test.emit(secondToken);
+    expect(test.accounts).toHaveLength(2);
+    await test.completeAccount(1, secondToken, "newer-session@example.invalid");
+    expect(test.element("email").textContent).toBe("newer-session@example.invalid");
+    await test.completeAccount(0, firstToken, "earlier-session@example.invalid");
+    expect(test.element("email").textContent).toBe("earlier-session@example.invalid");
+    expect(test.element("account").hidden).toBe(false);
+    expect(test.element("signedOut").hidden).toBe(true);
+    expect(test.element("plans").hidden).toBe(true);
+    refresh(test);
+    expect(test.fetchAccount).toHaveBeenCalledTimes(3);
+    // Despite the stale display, the actual refresh still uses the newer session token.
+    await test.completeAccount(2, secondToken, "newer-session@example.invalid");
+    expect(test.element("email").textContent).toBe("newer-session@example.invalid");
+    expect(test.getItem.mock.calls).toEqual([[storageKey], [storageKey]]);
+    expectNoNavigation(test);
   });
 });
