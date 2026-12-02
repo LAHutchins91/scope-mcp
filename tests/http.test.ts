@@ -249,7 +249,9 @@ describe("HTTP MCP", () => {
   it.each([
     { type: "customer.subscription.updated", id: "evt_failure_fixture" },
     { type: "checkout.session.completed", id: "evt_failure_fixture" },
-    { type: "customer.subscription.updated", id: `evt_${"x".repeat(128)}` }
+    { type: "customer.subscription.updated", id: "evt_a" },
+    ...["checkout.session.completed", "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted"]
+      .map((type) => ({ type, id: `evt_${"x".repeat(128)}` }))
   ])("returns a safe retryable failure for $type (id=$id)", async ({ type, id }) => {
     const options = await deps();
     const save = vi.spyOn(options.store, "updateProfile").mockRejectedValueOnce(new Error("synthetic-private-store-detail"));
@@ -282,7 +284,7 @@ describe("HTTP MCP", () => {
     expect(diagnostic).toHaveBeenCalledTimes(1);
   });
 
-  it.each([undefined, { private: "payload-detail" }, "evt_bad\nprivate-detail", "evt_bad\r", "evt_bad\u2028", "evt_bad\u2029", `evt_${"x".repeat(129)}`])("omits malformed or oversized event IDs from failure diagnostics (%j)", async (id) => {
+  it.each(["xevt_abc", "evt_a-b", "evt_", undefined, { private: "payload-detail" }, "evt_bad\nprivate-detail", "evt_bad\r", "evt_bad\u2028", "evt_bad\u2029", `evt_${"x".repeat(129)}`])("omits malformed or oversized event IDs from failure diagnostics (%j)", async (id) => {
     const options = await deps();
     vi.spyOn(options.store, "updateProfile").mockRejectedValue(new Error("private-store-error"));
     const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
