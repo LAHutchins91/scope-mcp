@@ -128,14 +128,23 @@ export function createApp(deps: ScopeDeps): Express {
       const object = event.data.object;
       const userId = scopeUserId(object);
       // Every app on the shared Stripe account receives every event; act only on our own.
+      let patch: Parameters<ScopeStore["updateProfile"]>[1] | undefined;
       if (userId && event.type === "checkout.session.completed" && isOwnCheckout(object, deps.appBaseUrl)) {
-        await deps.store.updateProfile(userId, {
+        patch = {
           stripeCustomerId: typeof object.customer === "string" ? object.customer : null,
           stripeSubscriptionId: typeof object.subscription === "string" ? object.subscription : null
-        });
+        };
       }
       if (userId && ["customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted"].includes(event.type) && isOwnSubscription(object, [deps.stripePriceMonthly, deps.stripePriceYearly])) {
-        await deps.store.updateProfile(userId, subscriptionPatch(object));
+        patch = subscriptionPatch(object);
+      }
+      if (userId && patch) {
+        try {
+          await deps.store.updateProfile(userId, patch);
+        } catch {
+          console.error("Scope webhook store update failed.");
+          return res.status(503).send("Webhook could not be processed");
+        }
       }
       res.json({ received: true });
     } catch {
