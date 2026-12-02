@@ -44,6 +44,16 @@ function fixture() {
 }
 
 describe("real authentication adapter with isolated Auth responses", () => {
+  it("characterizes the current acceptance of a truthy object Auth id", async () => {
+    const test = fixture();
+    test.fetchStub.mockResolvedValueOnce(Response.json({ id: {}, email: user.email, private: "must-not-return" }));
+    // Current truthiness behavior only, not a validated provider id contract.
+    expect(await authenticateWithSupabase(request(`Bearer ${token}`).req, authBase, anonKey)).toEqual({
+      user: { id: {}, email: user.email }, token
+    });
+    test.expectOneRequest();
+  });
+
   it("characterizes the current acceptance of a truthy numeric Auth id", async () => {
     const test = fixture();
     test.fetchStub.mockResolvedValueOnce(Response.json({ id: 42, email: user.email, private: "must-not-return" }));
@@ -159,6 +169,8 @@ describe("real authentication adapter with isolated Auth responses", () => {
 
   it.each([
     { label: "null user", body: null },
+    { label: "zero user id", body: { id: 0 } },
+    { label: "array user", body: [] },
     { label: "string user", body: "synthetic-user" },
     { label: "boolean user", body: true },
     { label: "number user", body: 42 },
