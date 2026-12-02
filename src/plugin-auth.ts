@@ -45,7 +45,8 @@ export function installPluginAuth(app: Express, baseUrl: string, supabaseUrl: st
 (async function(){
 var cfg=${config}, id=new URLSearchParams(location.search).get("authorization_id");
 function el(name){return document.getElementById(name)}
-function fail(error){el("status").textContent="";el("error").textContent=error.message||String(error)}
+var failureRevision=0;
+function fail(error){el("status").textContent="";el("error").textContent=error.message||String(error);return ++failureRevision}
 try{
  if(!cfg.supabaseUrl||!cfg.anonKey) throw new Error("OAuth is not configured on this server.");
  if(!window.supabase) throw new Error("Sign-in could not load. Refresh to try again.");
@@ -66,7 +67,7 @@ try{
    var grants=await client.auth.oauth.listGrants();if(grants.error) throw grants.error;
    var rows=Array.isArray(grants.data)?grants.data:(grants.data&&grants.data.grants)||[];
    if(!rows.length) el("grants").textContent="No applications are connected.";
-   rows.forEach(function(grant){var row=document.createElement("div");var title=document.createElement("p");title.textContent=grant.client.name||grant.client.id;row.appendChild(title);var button=document.createElement("button");button.textContent="Disconnect";row.appendChild(button);button.onclick=async function(){button.disabled=true;try{var revoked=await client.auth.oauth.revokeGrant({clientId:grant.client.id});if(revoked.error) throw revoked.error;row.remove()}catch(error){fail(error);button.disabled=false}};el("grants").appendChild(row)});
+   rows.forEach(function(grant){var row=document.createElement("div");var title=document.createElement("p");title.textContent=grant.client.name||grant.client.id;row.appendChild(title);var button=document.createElement("button");button.textContent="Disconnect";row.appendChild(button);var lastFailureRevision=0;button.onclick=async function(){button.disabled=true;try{var revoked=await client.auth.oauth.revokeGrant({clientId:grant.client.id});if(revoked.error) throw revoked.error;row.remove();if(lastFailureRevision&&lastFailureRevision===failureRevision){el("error").textContent="";lastFailureRevision=0}}catch(error){lastFailureRevision=fail(error);button.disabled=false}};el("grants").appendChild(row)});
    return;
  }
  if(!id) throw new Error("Open Scope from your assistant to start a new authorization request.");

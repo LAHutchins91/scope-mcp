@@ -392,7 +392,7 @@ describe("isolated emitted connections management", () => {
     expectConnectionsOnly(test);
   });
 
-  it("characterizes a successful retry removing the failed connection while its stale error remains", async () => {
+  it("removes the failed connection and clears its own error after a successful retry", async () => {
     const test = await fixture({ connections: true, grants: grants() });
     const { container, first, second, firstButton, secondButton } = expectTwoGrantRows(test);
     expect(test.clickElement(secondButton)).toBe(true);
@@ -408,14 +408,84 @@ describe("isolated emitted connections management", () => {
     expect(test.revocations).toHaveLength(2);
     expect(test.revocations[1]).not.toBe(test.revocations[0]);
     expect(container.children).toEqual([first, second]);
+    expect(test.element("error").textContent).toBe("Synthetic revoke refusal");
     test.revocations[1].resolve({});
     await settleUntil(() => container.children.length === 1);
     expect(container.children).toEqual([first]);
     expect(second.parent).toBeUndefined();
     expect(firstButton.disabled).toBe(false);
-    // Current behavior only; clearing the stale error is a separate runtime UX fix.
-    expect(test.element("error").textContent).toBe("Synthetic revoke refusal");
+    expect(test.element("error").textContent).toBe("");
     expect(test.revokeGrant.mock.calls).toEqual([[{ clientId: "client-bravo" }], [{ clientId: "client-bravo" }]]);
+    expectConnectionsOnly(test);
+  });
+
+  it("keeps a newer row failure when an earlier failed row's pending retry succeeds", async () => {
+    const test = await fixture({ connections: true, grants: grants() });
+    const { container, first, second, firstButton, secondButton } = expectTwoGrantRows(test);
+    expect(test.clickElement(firstButton)).toBe(true);
+    test.revocations[0].resolve({ error: new Error("Synthetic alpha refusal") });
+    await settleUntil(() => !firstButton.disabled);
+    expect(test.element("error").textContent).toBe("Synthetic alpha refusal");
+    expect(test.clickElement(firstButton)).toBe(true);
+    expect(test.clickElement(secondButton)).toBe(true);
+    expect(test.revocations).toHaveLength(3);
+    test.revocations[2].resolve({ error: new Error("Synthetic newer bravo refusal") });
+    await settleUntil(() => !secondButton.disabled);
+    expect(firstButton.disabled).toBe(true);
+    expect(container.children).toEqual([first, second]);
+    expect(test.element("error").textContent).toBe("Synthetic newer bravo refusal");
+    test.revocations[1].resolve({});
+    await settleUntil(() => container.children.length === 1);
+    expect(container.children).toEqual([second]);
+    expect(first.parent).toBeUndefined();
+    expect(secondButton.disabled).toBe(false);
+    expect(test.element("error").textContent).toBe("Synthetic newer bravo refusal");
+    expect(test.revokeGrant.mock.calls).toEqual([
+      [{ clientId: "client-alpha" }], [{ clientId: "client-alpha" }], [{ clientId: "client-bravo" }]
+    ]);
+    expectConnectionsOnly(test);
+  });
+
+  it("keeps another row's error when a connection succeeds without having failed", async () => {
+    const test = await fixture({ connections: true, grants: grants() });
+    const { container, first, second, firstButton, secondButton } = expectTwoGrantRows(test);
+    expect(test.clickElement(firstButton)).toBe(true);
+    test.revocations[0].resolve({ error: new Error("Synthetic alpha refusal") });
+    await settleUntil(() => !firstButton.disabled);
+    expect(test.clickElement(secondButton)).toBe(true);
+    expect(container.children).toEqual([first, second]);
+    expect(test.element("error").textContent).toBe("Synthetic alpha refusal");
+    test.revocations[1].resolve({});
+    await settleUntil(() => container.children.length === 1);
+    expect(container.children).toEqual([first]);
+    expect(second.parent).toBeUndefined();
+    expect(firstButton.disabled).toBe(false);
+    expect(test.element("error").textContent).toBe("Synthetic alpha refusal");
+    expect(test.revokeGrant.mock.calls).toEqual([[{ clientId: "client-alpha" }], [{ clientId: "client-bravo" }]]);
+    expectConnectionsOnly(test);
+  });
+
+  it("clears the latest own error after two deliberate failed attempts and a successful retry", async () => {
+    const test = await fixture({ connections: true, grants: grants() });
+    const { container, first, second, firstButton, secondButton } = expectTwoGrantRows(test);
+    for (const [index, message] of ["Synthetic first refusal", "Synthetic second refusal"].entries()) {
+      expect(test.clickElement(secondButton)).toBe(true);
+      expect(test.clickElement(secondButton)).toBe(false);
+      test.revocations[index].resolve({ error: new Error(message) });
+      await settleUntil(() => !secondButton.disabled);
+      expect(container.children).toEqual([first, second]);
+      expect(test.element("error").textContent).toBe(message);
+    }
+    expect(test.clickElement(secondButton)).toBe(true);
+    expect(test.revocations).toHaveLength(3);
+    expect(test.element("error").textContent).toBe("Synthetic second refusal");
+    test.revocations[2].resolve({});
+    await settleUntil(() => container.children.length === 1);
+    expect(container.children).toEqual([first]);
+    expect(second.parent).toBeUndefined();
+    expect(firstButton.disabled).toBe(false);
+    expect(test.element("error").textContent).toBe("");
+    expect(test.revokeGrant.mock.calls).toEqual(Array.from({ length: 3 }, () => [{ clientId: "client-bravo" }]));
     expectConnectionsOnly(test);
   });
 });
