@@ -3,7 +3,7 @@ import { TRIAL_PERIOD_DAYS } from "./access.js";
 
 export { TRIAL_PERIOD_DAYS };
 
-export type StripeEvent = { type: string; data: { object: Record<string, unknown> } };
+export type StripeEvent = { id?: unknown; type: string; data: { object: Record<string, unknown> } };
 
 export function readStripeEvent(rawBody: Buffer, signatureHeader: string, secret: string): StripeEvent {
   const fields = signatureHeader.split(",").map((part) => part.trim());

@@ -142,7 +142,11 @@ export function createApp(deps: ScopeDeps): Express {
         try {
           await deps.store.updateProfile(userId, patch);
         } catch {
-          console.error("Scope webhook store update failed.");
+          // Only event identity is diagnostic; never log the payload or error.
+          const eventId = typeof event.id === "string" && /^evt_[A-Za-z0-9_]{1,128}$/.test(event.id)
+            ? event.id : "unavailable";
+          // This branch only handles the exact event types selected above.
+          console.error(`Scope webhook store update failed. event_id=${eventId} event_type=${event.type}`);
           return res.status(503).send("Webhook could not be processed");
         }
       }
