@@ -112,6 +112,8 @@ describe("isolated account responses", () => {
   it.each([
     { status: "active", access: true },
     { status: "trialing", access: true },
+    { status: "past_due", access: false },
+    { status: "none", access: false },
     { status: "canceled", access: false }
   ])("returns verified ownership and $status access without extra fields", async ({ status, access }) => {
     const test = await fixture({ status });

@@ -76,7 +76,11 @@ async function fixture(options: {
       })
     });
   }
-  return { post, getProfile, authenticate, fetchImpl, providerCalls, deps };
+  function postWithoutBody() {
+    // Genuine absent parsed body: no serialized object, body option or content type.
+    return fetch(`${url}/billing/checkout`, { method: "POST" });
+  }
+  return { post, postWithoutBody, getProfile, authenticate, fetchImpl, providerCalls, deps };
 }
 
 async function validControl(route: Route, plan: Plan = "monthly") {
@@ -110,6 +114,25 @@ const errors: Record<Route, string> = {
 };
 
 describe("isolated billing route authorization", () => {
+  it("defaults a genuine no-body checkout request to verified monthly checkout", async () => {
+    const test = await fixture();
+    const response = await test.postWithoutBody();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ id: "fake_session", url: "https://provider-fixture.invalid/session" });
+    expect(test.authenticate).toHaveBeenCalledTimes(1);
+    expect(test.getProfile).toHaveBeenCalledExactlyOnceWith(userId);
+    expect(test.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(test.providerCalls).toHaveLength(1);
+    const call = test.providerCalls[0];
+    expect(call.path).toBe("/v1/checkout/sessions");
+    expect(call.form.get("customer")).toBe(customer);
+    expect(call.form.get("metadata[scope_user_id]")).toBe(userId);
+    expect(call.form.get("line_items[0][price]")).toBe(test.deps.stripePriceMonthly);
+    expect(call.form.get("success_url")).toBe(`${baseUrl}/?checkout=success`);
+    expect(call.form.get("cancel_url")).toBe(`${baseUrl}/?checkout=cancelled`);
+    expect(call.form.toString()).not.toContain("attacker");
+  });
+
   it.each([
     { label: "omitted", plan: undefined, omitPlan: true },
     { label: "null", plan: null, omitPlan: false },
