@@ -45,13 +45,29 @@ function deferred<T>() {
 }
 
 type DecisionResult = { data?: { redirect_url: string }; error?: Error };
+type GrantFixture = { client: { id: string; name?: string } };
 
 class ElementFixture {
   textContent = "";
   onclick?: () => unknown;
   onsubmit?: unknown;
-  constructor(public hidden: boolean, public disabled: boolean) {}
+  children: ElementFixture[] = [];
+  parent?: ElementFixture;
+  constructor(public hidden: boolean, public disabled: boolean, public tagName = "static") {}
   set innerHTML(_value: string) { throw new Error("The consent fixture forbids HTML insertion"); }
+  appendChild(child: ElementFixture) {
+    if (!["static", "div"].includes(this.tagName) || child.parent) throw new Error("Unsupported fixture append");
+    this.children.push(child);
+    child.parent = this;
+    return child;
+  }
+  remove() {
+    if (!this.parent) throw new Error("Cannot remove an unattached fixture element");
+    const index = this.parent.children.indexOf(this);
+    if (index < 0) throw new Error("Inconsistent fixture parent");
+    this.parent.children.splice(index, 1);
+    this.parent = undefined;
+  }
 }
 
 async function fixture(options: {
@@ -59,13 +75,19 @@ async function fixture(options: {
   missingId?: boolean;
   detailsError?: Error;
   detailsRedirect?: boolean;
+  connections?: boolean;
+  grants?: GrantFixture[];
+  wrappedGrants?: boolean;
+  listError?: Error;
 } = {}) {
   const unexpected: string[] = [];
   unexpectedByFixture.push(unexpected);
-  function forbidden(name: string) {
-    return vi.fn(() => { unexpected.push(name); throw new Error(`Unexpected fixture operation: ${name}`); });
+  function rejectUnexpected(name: string): never {
+    unexpected.push(name);
+    throw new Error(`Unexpected fixture operation: ${name}`);
   }
-  // Only properties used by these nine scenarios are modeled. Initial attributes
+  function forbidden(name: string) { return vi.fn(() => rejectUnexpected(name)); }
+  // Only properties used by these scenarios are modeled. Initial attributes
   // come from the real emitted markup, not an assumed visible/hidden state.
   const elements = new Map<string, ElementFixture>();
   const markup = html.slice(0, html.indexOf("<script"));
@@ -82,6 +104,17 @@ async function fixture(options: {
   const denied = deferred<DecisionResult>();
   const approveAuthorization = vi.fn((_id: string, _options: { skipBrowserRedirect: boolean }) => approved.promise);
   const denyAuthorization = vi.fn((_id: string, _options: { skipBrowserRedirect: boolean }) => denied.promise);
+  const revoked = deferred<{ error?: Error }>();
+  const listGrants = vi.fn(async () => {
+    if (!options.connections) rejectUnexpected("list grants in consent");
+    if (options.listError) return { error: options.listError };
+    const grants = options.grants ?? [];
+    return { data: options.wrappedGrants ? { grants } : grants };
+  });
+  const revokeGrant = vi.fn((_input: { clientId: string }) => {
+    if (!options.connections) rejectUnexpected("revoke grant in consent");
+    return revoked.promise;
+  });
   const clientName = "<img src=x onerror=unexpected()>";
   const details = {
     client: { name: clientName }, redirect_uri: redirectUrl, scope: "email offline_access",
@@ -99,17 +132,20 @@ async function fixture(options: {
     signOut: forbidden("sign-out"),
     oauth: {
       getAuthorizationDetails, approveAuthorization, denyAuthorization,
-      listGrants: forbidden("list grants"), revokeGrant: forbidden("revoke grant")
+      listGrants, revokeGrant
     }
   } };
   const createClient = vi.fn(() => client);
   const assign = vi.fn((_url: string) => {});
   const context = createContext({
     URLSearchParams,
-    document: { getElementById: element, createElement: forbidden("create DOM element") },
+    document: { getElementById: element, createElement: (tag: string) => {
+      if (!options.connections || !["div", "p", "button"].includes(tag)) rejectUnexpected(`create DOM element ${tag}`);
+      return new ElementFixture(false, false, tag);
+    } },
     window: { supabase: { createClient } },
     location: {
-      origin: appBase, pathname: "/oauth/consent",
+      origin: appBase, pathname: options.connections ? "/connections" : "/oauth/consent",
       search: options.missingId ? "" : `?${new URLSearchParams({ authorization_id: authorizationId })}`,
       assign, reload: forbidden("reload")
     },
@@ -124,15 +160,15 @@ async function fixture(options: {
     expect(approveAuthorization).not.toHaveBeenCalled();
     expect(denyAuthorization).not.toHaveBeenCalled();
   }
-  function click(id: string) {
-    const target = element(id);
+  function clickElement(target: ElementFixture) {
     if (target.hidden || target.disabled) return false;
-    if (!target.onclick) throw new Error(`No click handler: ${id}`);
+    if (!target.onclick) throw new Error("No click handler on fixture element");
     target.onclick();
     return true;
   }
-  return { element, click, assign, getAuthorizationDetails, approveAuthorization, denyAuthorization,
-    approved, denied, clientName, expectNoDecision };
+  function click(id: string) { return clickElement(element(id)); }
+  return { element, click, clickElement, assign, getAuthorizationDetails, approveAuthorization, denyAuthorization,
+    approved, denied, clientName, expectNoDecision, listGrants, revokeGrant, revoked };
 }
 
 async function settleUntil(observed: () => boolean) {
@@ -237,5 +273,113 @@ describe("isolated emitted consent decisions", () => {
     ]);
     expect(other).not.toHaveBeenCalled();
     expect(test.assign).toHaveBeenCalledExactlyOnceWith(redirectUrl);
+  });
+});
+
+function grants(): GrantFixture[] {
+  return [
+    { client: { id: "client-alpha", name: "<img src=x onerror=unexpected()>" } },
+    { client: { id: "client-bravo" } }
+  ];
+}
+
+function expectConnectionsOnly(test: Awaited<ReturnType<typeof fixture>>) {
+  expect(test.listGrants).toHaveBeenCalledExactlyOnceWith();
+  expect(test.getAuthorizationDetails).not.toHaveBeenCalled();
+  test.expectNoDecision();
+  expect(test.assign).not.toHaveBeenCalled();
+}
+
+function expectTwoGrantRows(test: Awaited<ReturnType<typeof fixture>>) {
+  const container = test.element("grants");
+  expect(container.children).toHaveLength(2);
+  const [first, second] = container.children;
+  for (const row of [first, second]) {
+    expect(row.tagName).toBe("div");
+    expect(row.parent).toBe(container);
+    expect(row.children.map((child) => child.tagName)).toEqual(["p", "button"]);
+    expect(row.children[1].textContent).toBe("Disconnect");
+    expect(row.children[1].disabled).toBe(false);
+  }
+  expect(first.children[0].textContent).toBe("<img src=x onerror=unexpected()>");
+  expect(second.children[0].textContent).toBe("client-bravo");
+  expect(test.element("error").textContent).toBe("");
+  expect(test.revokeGrant).not.toHaveBeenCalled();
+  return { container, first, second, firstButton: first.children[1], secondButton: second.children[1] };
+}
+
+describe("isolated emitted connections management", () => {
+  it("uses the connections pathname even when an authorization id is present", async () => {
+    const test = await fixture({ connections: true, grants: [grants()[0]] });
+    expectConnectionsOnly(test);
+    expect(test.element("heading").textContent).toBe("Connected applications");
+    expect(test.element("connections").hidden).toBe(false);
+    expect(test.element("consent").hidden).toBe(true);
+    expect(test.element("grants").children).toHaveLength(1);
+    expect(test.revokeGrant).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("shows an empty grant list (wrapped=%s)", async (wrappedGrants) => {
+    const test = await fixture({ connections: true, grants: [], wrappedGrants });
+    expectConnectionsOnly(test);
+    expect(test.element("grants").textContent).toBe("No applications are connected.");
+    expect(test.element("grants").children).toEqual([]);
+    expect(test.revokeGrant).not.toHaveBeenCalled();
+    expect(test.element("error").textContent).toBe("");
+  });
+
+  it.each([false, true])("renders separate named and fallback grant identities as text (wrapped=%s)", async (wrappedGrants) => {
+    const test = await fixture({ connections: true, grants: grants(), wrappedGrants });
+    expectConnectionsOnly(test);
+    expectTwoGrantRows(test);
+  });
+
+  it("shows list failure without fabricating an empty or connected state", async () => {
+    const test = await fixture({ connections: true, listError: new Error("Synthetic list refusal") });
+    expectConnectionsOnly(test);
+    expect(test.element("error").textContent).toBe("Synthetic list refusal");
+    expect(test.element("grants").textContent).toBe("");
+    expect(test.element("grants").children).toEqual([]);
+    expect(test.revokeGrant).not.toHaveBeenCalled();
+  });
+
+  it("removes only the selected connection after its deferred revocation succeeds", async () => {
+    const test = await fixture({ connections: true, grants: grants() });
+    const { container, first, second, firstButton, secondButton } = expectTwoGrantRows(test);
+    expect(test.clickElement(secondButton)).toBe(true);
+    expect(secondButton.disabled).toBe(true);
+    expect(firstButton.disabled).toBe(false);
+    expect(test.clickElement(secondButton)).toBe(false);
+    expect(test.revokeGrant).toHaveBeenCalledExactlyOnceWith({ clientId: "client-bravo" });
+    expect(container.children).toEqual([first, second]);
+    test.revoked.resolve({});
+    await settleUntil(() => container.children.length === 1);
+    expect(container.children).toEqual([first]);
+    expect(first.parent).toBe(container);
+    expect(firstButton.disabled).toBe(false);
+    expect(second.parent).toBeUndefined();
+    expect(test.revokeGrant).toHaveBeenCalledTimes(1);
+    expect(test.element("error").textContent).toBe("");
+    expectConnectionsOnly(test);
+  });
+
+  it("keeps a failed connection visible until a deliberate successful retry", async () => {
+    const test = await fixture({ connections: true, grants: grants() });
+    const { container, first, second, firstButton, secondButton } = expectTwoGrantRows(test);
+    expect(test.clickElement(secondButton)).toBe(true);
+    test.revoked.resolve({ error: new Error("Synthetic revoke refusal") });
+    await settleUntil(() => !secondButton.disabled);
+    expect(test.element("error").textContent).toBe("Synthetic revoke refusal");
+    expect(container.children).toEqual([first, second]);
+    expect(firstButton.disabled).toBe(false);
+    expect(test.revokeGrant).toHaveBeenCalledExactlyOnceWith({ clientId: "client-bravo" });
+    test.revokeGrant.mockResolvedValueOnce({});
+    expect(test.clickElement(secondButton)).toBe(true);
+    await settleUntil(() => container.children.length === 1);
+    expect(container.children).toEqual([first]);
+    expect(second.parent).toBeUndefined();
+    expect(firstButton.disabled).toBe(false);
+    expect(test.revokeGrant.mock.calls).toEqual([[{ clientId: "client-bravo" }], [{ clientId: "client-bravo" }]]);
+    expectConnectionsOnly(test);
   });
 });
