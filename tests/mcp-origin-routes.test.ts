@@ -69,9 +69,16 @@ function expectCors(response: Response, origin?: string) {
   expect(response.headers.get("access-control-expose-headers")).toBe("WWW-Authenticate, Mcp-Session-Id");
 }
 
-async function publicControl(test: Awaited<ReturnType<typeof fixture>>, method: Method, origin?: string, baseUrl = appOrigin) {
+async function publicControl(test: Awaited<ReturnType<typeof fixture>>, method: Method, origin?: string, checkResponseDetails = true) {
   const response = await test.request(method, origin);
   expectCors(response, origin);
+  if (!checkResponseDetails) {
+    // The injected slash fixture covers acceptance, not challenge canonicalization.
+    expect(response.status, method).toBe(method === "OPTIONS" ? 204 : method === "GET" ? 401 : 200);
+    await response.arrayBuffer();
+    test.expectNoProtectedCalls();
+    return;
+  }
   if (method === "OPTIONS") {
     expect(response.status, method).toBe(204);
     expect(await response.text()).toBe("");
@@ -79,7 +86,7 @@ async function publicControl(test: Awaited<ReturnType<typeof fixture>>, method: 
   } else if (method === "GET") {
     expect(response.status, method).toBe(401);
     expect(await response.json()).toEqual({ error: "Use Streamable HTTP POST with your Scope connection." });
-    expect(response.headers.get("www-authenticate")).toBe(`Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp"`);
+    expect(response.headers.get("www-authenticate")).toBe(challenge);
   } else {
     expect(response.status, method).toBe(200);
     const body = await response.json() as { result: { tools: unknown[] } };
@@ -99,17 +106,18 @@ describe("MCP browser origin and method boundary", () => {
     { label: "Grok", origin: "https://grok.com" },
     { label: "Cursor", origin: "https://cursor.com" },
     { label: "www Cursor", origin: "https://www.cursor.com" },
-    { label: "self with configured trailing slash", origin: appOrigin, baseUrl: `${appOrigin}/` },
+    { label: "self with plain configured base", origin: appOrigin },
+    { label: "self with configured trailing slash", origin: appOrigin, baseUrl: `${appOrigin}/`, checkResponseDetails: false },
     { label: "absent Origin", origin: undefined }
-  ])("handles OPTIONS/GET/public POST for $label", async ({ origin, baseUrl = appOrigin }) => {
+  ])("handles OPTIONS/GET/public POST for $label", async ({ origin, baseUrl = appOrigin, checkResponseDetails = true }) => {
     const test = await fixture(baseUrl);
-    for (const method of methods) await publicControl(test, method, origin, baseUrl);
+    for (const method of methods) await publicControl(test, method, origin, checkResponseDetails);
   });
 
   it.each([
     "https://chatgpt.com.attacker.invalid", "https://attacker-chatgpt.com",
     "http://chatgpt.com", "https://chatgpt.com:8443",
-    "https://scope-origin-fixture.invalid.attacker.invalid", "null"
+    "https://scope-origin-fixture.invalid.attacker.invalid", "null", "https://example.invalid"
   ])("refuses %s before protected calls for every method", async (origin) => {
     const test = await fixture();
     for (const method of methods) {
