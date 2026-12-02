@@ -10,24 +10,33 @@ const authBase = "https://consent-auth-fixture.invalid";
 const publicKey = "synthetic-public-key-not-a-credential";
 const authorizationId = "fixture request & /?";
 const redirectUrl = "https://assistant-fixture.invalid/return";
-let html = "";
-let script = "";
+const rendered = new Map<string, { html: string; script: string }>();
+const fixtureNow = 1_800_000_000_000;
 const unexpectedByFixture: string[][] = [];
 
 beforeAll(async () => {
   const app = express();
   installPluginAuth(app, appBase, authBase, publicKey);
+  for (const variant of ["missingUrl", "missingKey"]) {
+    const child = express();
+    installPluginAuth(child, appBase, variant === "missingUrl" ? "" : authBase, variant === "missingKey" ? "" : publicKey);
+    app.use(`/${variant}`, child);
+  }
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/consent`);
-    expect(response.status).toBe(200);
-    html = await response.text();
-    const inline = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
-      .filter((match) => !/\bsrc\s*=/.test(match[1]));
-    expect(inline).toHaveLength(1);
-    script = inline[0][2];
-    expect(script).toContain("getAuthorizationDetails");
+    for (const variant of ["configured", "missingUrl", "missingKey"]) {
+      const prefix = variant === "configured" ? "" : `/${variant}`;
+      const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${prefix}/oauth/consent`);
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      const inline = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
+        .filter((match) => !/\bsrc\s*=/.test(match[1]));
+      expect(inline).toHaveLength(1);
+      const script = inline[0][2];
+      expect(script).toContain("getAuthorizationDetails");
+      rendered.set(variant, { html, script });
+    }
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
@@ -40,8 +49,9 @@ afterEach(() => {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 type DecisionResult = { data?: { redirect_url: string }; error?: Error };
@@ -49,8 +59,10 @@ type GrantFixture = { client: { id: string; name?: string } };
 
 class ElementFixture {
   textContent = "";
+  value = "";
   onclick?: () => unknown;
-  onsubmit?: unknown;
+  onsubmit?: (this: ElementFixture, event: { preventDefault: () => void }) => unknown;
+  querySelector?: (selector: string) => ElementFixture;
   children: ElementFixture[] = [];
   parent?: ElementFixture;
   constructor(public hidden: boolean, public disabled: boolean, public tagName = "static") {}
@@ -71,6 +83,10 @@ class ElementFixture {
 }
 
 async function fixture(options: {
+  config?: "missingUrl" | "missingKey";
+  missingClient?: boolean;
+  action?: "oauth" | "password" | "signout";
+  storageError?: boolean;
   signedIn?: boolean;
   sessionError?: Error;
   missingId?: boolean;
@@ -88,6 +104,9 @@ async function fixture(options: {
     throw new Error(`Unexpected fixture operation: ${name}`);
   }
   function forbidden(name: string) { return vi.fn(() => rejectUnexpected(name)); }
+  const page = rendered.get(options.config ?? "configured");
+  if (!page) throw new Error("Missing real rendered configuration fixture");
+  const { html, script } = page;
   // Only properties used by these scenarios are modeled. Initial attributes
   // come from the real emitted markup, not an assumed visible/hidden state.
   const elements = new Map<string, ElementFixture>();
@@ -101,6 +120,31 @@ async function fixture(options: {
     if (!found) throw new Error(`Unmodeled rendered element: ${id}`);
     return found;
   }
+  const formMarkup = /<form\b[^>]*\bid="passwordForm"[^>]*>([\s\S]*?)<\/form>/.exec(markup)?.[1];
+  if (!formMarkup) throw new Error("Missing rendered password form");
+  const submitButtons = [...formMarkup.matchAll(/<button\b([^>]*)>/g)];
+  if (submitButtons.length !== 1) throw new Error("Password fixture needs exactly one rendered submit button");
+  const passwordButton = new ElementFixture(/\bhidden(?:\s|=|$)/.test(submitButtons[0][1]), /\bdisabled(?:\s|=|$)/.test(submitButtons[0][1]), "button");
+  element("passwordForm").querySelector = (selector) => {
+    if (options.action !== "password" || selector !== "button") rejectUnexpected(`password form selector ${selector}`);
+    return passwordButton;
+  };
+  const actionResults: Array<ReturnType<typeof deferred<{ error?: Error }>>> = [];
+  function pendingAction(action: "oauth" | "password" | "signout") {
+    if (options.action !== action) rejectUnexpected(`${action} action`);
+    const pending = deferred<{ error?: Error }>();
+    actionResults.push(pending);
+    return pending.promise;
+  }
+  const signInWithPassword = vi.fn((_input: { email: string; password: string }) => pendingAction("password"));
+  const signInWithOAuth = vi.fn((_input: { provider: string; options: { redirectTo: string } }) => pendingAction("oauth"));
+  const signOut = vi.fn((_input: { scope: string }) => pendingAction("signout"));
+  const storage = new Map<string, string>();
+  const setItem = vi.fn((key: string, value: string) => {
+    if (options.action !== "oauth") rejectUnexpected("storage write");
+    if (options.storageError) throw new Error("Synthetic storage refusal");
+    storage.set(key, value);
+  });
   const approved = deferred<DecisionResult>();
   const denied = deferred<DecisionResult>();
   const approveAuthorization = vi.fn((_id: string, _options: { skipBrowserRedirect: boolean }) => approved.promise);
@@ -130,9 +174,7 @@ async function fixture(options: {
     ? null : { user: { email: "owner@example.invalid" } } } }));
   const client = { auth: {
     getSession,
-    signInWithPassword: forbidden("password sign-in"),
-    signInWithOAuth: forbidden("provider sign-in"),
-    signOut: forbidden("sign-out"),
+    signInWithPassword, signInWithOAuth, signOut,
     oauth: {
       getAuthorizationDetails, approveAuthorization, denyAuthorization,
       listGrants, revokeGrant
@@ -140,25 +182,33 @@ async function fixture(options: {
   } };
   const createClient = vi.fn(() => client);
   const assign = vi.fn((_url: string) => {});
+  const reload = vi.fn(() => {
+    if (options.action !== "password" && options.action !== "signout") rejectUnexpected("reload");
+  });
   const context = createContext({
-    URLSearchParams,
+    URLSearchParams, Date: { now: () => fixtureNow },
     document: { getElementById: element, createElement: (tag: string) => {
       if (!options.connections || !["div", "p", "button"].includes(tag)) rejectUnexpected(`create DOM element ${tag}`);
       return new ElementFixture(false, false, tag);
     } },
-    window: { supabase: { createClient } },
+    window: options.missingClient ? {} : { supabase: { createClient } },
     location: {
       origin: appBase, pathname: options.connections ? "/connections" : "/oauth/consent",
       search: options.missingId ? "" : `?${new URLSearchParams({ authorization_id: authorizationId })}`,
-      assign, reload: forbidden("reload")
+      assign, reload
     },
-    sessionStorage: { getItem: forbidden("storage read"), setItem: forbidden("storage write"), removeItem: forbidden("storage remove") },
+    sessionStorage: { getItem: forbidden("storage read"), setItem, removeItem: forbidden("storage remove") },
     fetch: forbidden("network fetch")
   });
   // Runs the actual emitted async IIFE; the external CDN script is never loaded.
   await runInContext(script, context, { timeout: 1_000 });
-  expect(createClient).toHaveBeenCalledExactlyOnceWith(authBase, publicKey);
-  expect(getSession).toHaveBeenCalledTimes(1);
+  if (options.config || options.missingClient) {
+    expect(createClient).not.toHaveBeenCalled();
+    expect(getSession).not.toHaveBeenCalled();
+  } else {
+    expect(createClient).toHaveBeenCalledExactlyOnceWith(authBase, publicKey);
+    expect(getSession).toHaveBeenCalledTimes(1);
+  }
   function expectNoDecision() {
     expect(approveAuthorization).not.toHaveBeenCalled();
     expect(denyAuthorization).not.toHaveBeenCalled();
@@ -170,8 +220,18 @@ async function fixture(options: {
     return true;
   }
   function click(id: string) { return clickElement(element(id)); }
+  const preventDefault = vi.fn();
+  function submitPassword() {
+    if (passwordButton.disabled || element("passwordLogin").hidden) return false;
+    const form = element("passwordForm");
+    if (!form.onsubmit) throw new Error("No rendered form submit handler");
+    form.onsubmit.call(form, { preventDefault });
+    return true;
+  }
   return { element, click, clickElement, assign, getAuthorizationDetails, approveAuthorization, denyAuthorization,
-    approved, denied, clientName, expectNoDecision, listGrants, revokeGrant, revocations };
+    approved, denied, clientName, expectNoDecision, listGrants, revokeGrant, revocations,
+    createClient, getSession, signInWithPassword, signInWithOAuth, signOut, actionResults,
+    storage, setItem, reload, passwordButton, preventDefault, submitPassword };
 }
 
 async function settleUntil(observed: () => boolean) {
@@ -183,6 +243,150 @@ async function settleUntil(observed: () => boolean) {
     await Promise.resolve();
   }
   throw new Error("The emitted script did not settle the declared fake operation");
+}
+
+describe("isolated emitted sign-in controls", () => {
+  it.each(["missingUrl", "missingKey"] as const)("stops before Auth when configuration is %s", async (config) => {
+    const test = await fixture({ config });
+    expect(test.element("error").textContent).toBe("OAuth is not configured on this server.");
+    expect(test.element("status").textContent).toBe("");
+    for (const id of ["signin", "passwordLogin", "signout", "consent", "connections"]) expect(test.element(id).hidden, id).toBe(true);
+    expectNoSignInEffects(test);
+  });
+
+  it("stops before Auth when the external client is absent", async () => {
+    const test = await fixture({ missingClient: true });
+    expect(test.element("error").textContent).toBe("Sign-in could not load. Refresh to try again.");
+    expect(test.element("status").textContent).toBe("");
+    for (const id of ["signin", "passwordLogin", "signout", "consent", "connections"]) expect(test.element(id).hidden, id).toBe(true);
+    expectNoSignInEffects(test);
+  });
+
+  it.each([false, true])("stores the exact pending request before provider sign-in (missingId=%s)", async (missingId) => {
+    const test = await fixture({ signedIn: false, action: "oauth", missingId });
+    expect(test.click("signin")).toBe(true);
+    expect(test.element("signin").disabled).toBe(true);
+    expect(test.click("signin")).toBe(false);
+    const saved = JSON.stringify({ id: missingId ? null : authorizationId, createdAt: fixtureNow });
+    expect(test.setItem).toHaveBeenCalledExactlyOnceWith("scopePluginReturn", saved);
+    expect(test.storage.get("scopePluginReturn")).toBe(saved);
+    expect(test.signInWithOAuth).toHaveBeenCalledExactlyOnceWith({ provider: "google", options: { redirectTo: `${appBase}/` } });
+    expect(test.setItem.mock.invocationCallOrder[0]).toBeLessThan(test.signInWithOAuth.mock.invocationCallOrder[0]);
+    expect(test.actionResults).toHaveLength(1);
+    test.actionResults[0].resolve({});
+    // Success has no local navigation or post-await UI mutation to await.
+    // Drain the known resolved promise, then verify it did not invent either.
+    await test.actionResults[0].promise;
+    await Promise.resolve();
+    expect(test.element("signin").disabled).toBe(true);
+    expect(test.element("error").textContent).toBe("");
+    expect(test.assign).not.toHaveBeenCalled();
+    expect(test.reload).not.toHaveBeenCalled();
+    expect(test.signInWithPassword).not.toHaveBeenCalled();
+    expect(test.signOut).not.toHaveBeenCalled();
+    expectSignedOutNoDownstream(test);
+  });
+
+  it.each(["returned", "rejected", "storage"] as const)("restores provider sign-in after a %s failure without retrying", async (failure) => {
+    const test = await fixture({ signedIn: false, action: "oauth", storageError: failure === "storage" });
+    expect(test.click("signin")).toBe(true);
+    if (failure !== "storage") {
+      expect(test.element("signin").disabled).toBe(true);
+      expect(test.click("signin")).toBe(false);
+      if (failure === "returned") test.actionResults[0].resolve({ error: new Error("Synthetic provider refusal") });
+      else test.actionResults[0].reject(new Error("Synthetic provider refusal"));
+    }
+    await settleUntil(() => !test.element("signin").disabled);
+    expect(test.element("error").textContent).toBe(failure === "storage" ? "Synthetic storage refusal" : "Synthetic provider refusal");
+    expect(test.element("status").textContent).toBe("");
+    const saved = JSON.stringify({ id: authorizationId, createdAt: fixtureNow });
+    expect(test.setItem).toHaveBeenCalledExactlyOnceWith("scopePluginReturn", saved);
+    if (failure === "storage") {
+      expect(test.storage.size).toBe(0);
+      expect(test.signInWithOAuth).not.toHaveBeenCalled();
+      expect(test.actionResults).toEqual([]);
+    } else {
+      expect(test.storage.get("scopePluginReturn")).toBe(saved);
+      expect(test.signInWithOAuth).toHaveBeenCalledExactlyOnceWith({ provider: "google", options: { redirectTo: `${appBase}/` } });
+      expect(test.actionResults).toHaveLength(1);
+    }
+    expect(test.assign).not.toHaveBeenCalled();
+    expect(test.reload).not.toHaveBeenCalled();
+    expect(test.signInWithPassword).not.toHaveBeenCalled();
+    expect(test.signOut).not.toHaveBeenCalled();
+    expectSignedOutNoDownstream(test);
+  });
+
+  it.each(["success", "returned", "rejected"] as const)("handles a %s password response with current clearing behavior", async (outcome) => {
+    const test = await fixture({ signedIn: false, action: "password" });
+    test.element("loginEmail").value = "synthetic@example.invalid";
+    test.element("loginPassword").value = "synthetic-not-a-real-password";
+    expect(test.submitPassword()).toBe(true);
+    expect(test.preventDefault).toHaveBeenCalledTimes(1);
+    expect(test.passwordButton.disabled).toBe(true);
+    expect(test.submitPassword()).toBe(false);
+    expect(test.signInWithPassword).toHaveBeenCalledExactlyOnceWith({ email: "synthetic@example.invalid", password: "synthetic-not-a-real-password" });
+    expect(test.element("loginPassword").value).toBe("synthetic-not-a-real-password");
+    expect(test.reload).not.toHaveBeenCalled();
+    expect(test.actionResults).toHaveLength(1);
+    if (outcome === "rejected") test.actionResults[0].reject(new Error("Synthetic password transport refusal"));
+    else test.actionResults[0].resolve(outcome === "returned" ? { error: new Error("Synthetic provider detail") } : {});
+    await settleUntil(() => outcome === "success" ? test.reload.mock.calls.length === 1 : !test.passwordButton.disabled);
+    // Characterization only: a rejected promise skips the existing post-await clear.
+    expect(test.element("loginPassword").value).toBe(outcome === "rejected" ? "synthetic-not-a-real-password" : "");
+    expect(test.element("error").textContent).toBe(outcome === "success" ? "" : outcome === "returned"
+      ? "Email sign-in failed. Check the account and try again." : "Synthetic password transport refusal");
+    expect(test.reload).toHaveBeenCalledTimes(outcome === "success" ? 1 : 0);
+    expect(test.passwordButton.disabled).toBe(outcome === "success");
+    expect(test.signInWithPassword).toHaveBeenCalledTimes(1);
+    expect(test.preventDefault).toHaveBeenCalledTimes(1);
+    expect(test.setItem).not.toHaveBeenCalled();
+    expect(test.signInWithOAuth).not.toHaveBeenCalled();
+    expect(test.signOut).not.toHaveBeenCalled();
+    expect(test.assign).not.toHaveBeenCalled();
+    expectSignedOutNoDownstream(test);
+  });
+
+  it.each(["success", "returned", "rejected"] as const)("handles a %s local sign-out on connections", async (outcome) => {
+    const test = await fixture({ connections: true, grants: [], action: "signout" });
+    expect(test.click("signout")).toBe(true);
+    expect(test.element("signout").disabled).toBe(true);
+    expect(test.click("signout")).toBe(false);
+    expect(test.signOut).toHaveBeenCalledExactlyOnceWith({ scope: "local" });
+    expect(test.actionResults).toHaveLength(1);
+    expect(test.reload).not.toHaveBeenCalled();
+    if (outcome === "rejected") test.actionResults[0].reject(new Error("Synthetic sign-out refusal"));
+    else test.actionResults[0].resolve(outcome === "returned" ? { error: new Error("Synthetic sign-out refusal") } : {});
+    await settleUntil(() => outcome === "success" ? test.reload.mock.calls.length === 1 : !test.element("signout").disabled);
+    expect(test.element("error").textContent).toBe(outcome === "success" ? "" : "Synthetic sign-out refusal");
+    expect(test.element("signout").disabled).toBe(outcome === "success");
+    expect(test.reload).toHaveBeenCalledTimes(outcome === "success" ? 1 : 0);
+    expect(test.signOut).toHaveBeenCalledTimes(1);
+    expect(test.revokeGrant).not.toHaveBeenCalled();
+    expect(test.signInWithPassword).not.toHaveBeenCalled();
+    expect(test.signInWithOAuth).not.toHaveBeenCalled();
+    expect(test.setItem).not.toHaveBeenCalled();
+    expectConnectionsOnly(test);
+  });
+});
+
+function expectSignedOutNoDownstream(test: Awaited<ReturnType<typeof fixture>>) {
+  expect(test.getAuthorizationDetails).not.toHaveBeenCalled();
+  expect(test.listGrants).not.toHaveBeenCalled();
+  expect(test.revokeGrant).not.toHaveBeenCalled();
+  test.expectNoDecision();
+}
+
+function expectNoSignInEffects(test: Awaited<ReturnType<typeof fixture>>) {
+  expect(test.createClient).not.toHaveBeenCalled();
+  expect(test.getSession).not.toHaveBeenCalled();
+  expect(test.signInWithOAuth).not.toHaveBeenCalled();
+  expect(test.signInWithPassword).not.toHaveBeenCalled();
+  expect(test.signOut).not.toHaveBeenCalled();
+  expect(test.setItem).not.toHaveBeenCalled();
+  expect(test.reload).not.toHaveBeenCalled();
+  expect(test.assign).not.toHaveBeenCalled();
+  expectSignedOutNoDownstream(test);
 }
 
 describe("isolated emitted consent decisions", () => {
