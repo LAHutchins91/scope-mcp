@@ -422,3 +422,24 @@ describe("isolated emitted stale account response characterization", () => {
     expectNoNavigation(test);
   });
 });
+
+describe("isolated saved-return validation policy", () => {
+  it("accepts exactly 60000 milliseconds of future clock skew", async () => {
+    await expectResume(pending("future-boundary", now + 60000), destination("future-boundary"));
+  });
+  it("refuses a timestamp 60001 milliseconds in the future", async () => {
+    await expectFallback(pending("future-refused", now + 60001));
+  });
+  it.each([true, null])("refuses a non-number or null timestamp: %j", async (createdAt) => {
+    await expectFallback(JSON.stringify({ id: "timestamp-refused", createdAt }));
+  });
+  it.each(["1e400", "-1e400"])("refuses a JSON number that parses as non-finite: %s", async (numberLiteral) => {
+    // Unlike JSON.stringify(NaN/Infinity), literal out-of-range JSON numbers parse to infinities.
+    const saved = `{"id":"non-finite","createdAt":${numberLiteral}}`;
+    expect(Number.isFinite(JSON.parse(saved).createdAt)).toBe(false);
+    await expectFallback(saved);
+  });
+  it.each([42, { synthetic: "object-id" }, true])("uses the connections fallback for a non-string id: %j", async (id) => {
+    await expectResume(pending(id), "/connections");
+  });
+});
