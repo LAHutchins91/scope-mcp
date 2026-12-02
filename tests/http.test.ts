@@ -246,12 +246,16 @@ describe("HTTP MCP", () => {
     expect(await health.json()).toMatchObject({ ok: true, service: "scope", oauthConfigured: true, billingConfigured: true });
   });
 
-  it.each(["customer.subscription.updated", "checkout.session.completed"])("returns a safe retryable failure when %s cannot save", async (type) => {
+  it.each([
+    { type: "customer.subscription.updated", id: "evt_failure_fixture" },
+    { type: "checkout.session.completed", id: "evt_failure_fixture" },
+    { type: "customer.subscription.updated", id: `evt_${"x".repeat(128)}` }
+  ])("returns a safe retryable failure for $type (id=$id)", async ({ type, id }) => {
     const options = await deps();
     const save = vi.spyOn(options.store, "updateProfile").mockRejectedValueOnce(new Error("synthetic-private-store-detail"));
     const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
     const url = await listen(createApp(options));
-    const payload = JSON.stringify({ id: "evt_failure_fixture", type, data: { object: {
+    const payload = JSON.stringify({ id, type, data: { object: {
       id: "sub_fixture", customer: "cus_fixture", subscription: "sub_fixture", status: "active",
       success_url: `${options.appBaseUrl}/?checkout=success`,
       items: { data: [{ price: options.stripePriceMonthly }] }, metadata: { scope_user_id: "user-1" }
@@ -268,7 +272,7 @@ describe("HTTP MCP", () => {
     const failed = await send(signature);
     expect(failed.status).toBe(503);
     expect(await failed.text()).toBe("Webhook could not be processed");
-    expect(diagnostic.mock.calls).toEqual([[`Scope webhook store update failed. event_id=evt_failure_fixture event_type=${type}`]]);
+    expect(diagnostic.mock.calls).toEqual([[`Scope webhook store update failed. event_id=${id} event_type=${type}`]]);
     expect(save).toHaveBeenCalledTimes(1);
     expect((await options.store.getProfile("user-1")).subscriptionStatus).toBe("none");
     const retried = await send(signature);
@@ -278,7 +282,7 @@ describe("HTTP MCP", () => {
     expect(diagnostic).toHaveBeenCalledTimes(1);
   });
 
-  it.each([undefined, { private: "payload-detail" }, "evt_bad\nprivate-detail", `evt_${"x".repeat(129)}`])("omits malformed or oversized event IDs from failure diagnostics (%j)", async (id) => {
+  it.each([undefined, { private: "payload-detail" }, "evt_bad\nprivate-detail", "evt_bad\r", "evt_bad\u2028", "evt_bad\u2029", `evt_${"x".repeat(129)}`])("omits malformed or oversized event IDs from failure diagnostics (%j)", async (id) => {
     const options = await deps();
     vi.spyOn(options.store, "updateProfile").mockRejectedValue(new Error("private-store-error"));
     const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
