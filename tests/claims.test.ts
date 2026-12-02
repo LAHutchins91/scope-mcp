@@ -22,6 +22,14 @@ function validate(value: string) {
 }
 
 describe("MCP claims", () => {
+  it("characterizes the current TypeError for a decoded null claims payload", () => {
+    const claims = validClaims();
+    expect(validate(token(claims))).toEqual(claims);
+    const nullPayload = `aaa.${Buffer.from("null").toString("base64url")}.ccc`;
+    // Current behavior only; normalizing this to a friendly error needs a runtime change.
+    expect(() => validate(nullPayload)).toThrow(TypeError);
+  });
+
   it("accepts an authenticated token for this resource", () => {
     const claims = validClaims();
     expect(validate(token(claims))).toEqual(claims);

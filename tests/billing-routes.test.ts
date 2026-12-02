@@ -65,11 +65,11 @@ async function fixture(options: {
   servers.push(server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  async function post(route: Route, plan: Plan = "monthly") {
+  async function post(route: Route, plan: unknown = "monthly", omitPlan = false) {
     return fetch(`${url}/billing/${route}`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        plan, userId: "fake_attacker_user", customer: "fake_attacker_customer",
+        ...(omitPlan ? {} : { plan }), userId: "fake_attacker_user", customer: "fake_attacker_customer",
         customerId: "fake_attacker_customer", email: "attacker@example.invalid",
         priceId: "fake_attacker_price", return_url: "https://attacker.invalid/",
         success_url: "https://attacker.invalid/", cancel_url: "https://attacker.invalid/"
@@ -110,6 +110,29 @@ const errors: Record<Route, string> = {
 };
 
 describe("isolated billing route authorization", () => {
+  it.each([
+    { label: "omitted", plan: undefined, omitPlan: true },
+    { label: "null", plan: null, omitPlan: false },
+    { label: "wrong-case annual", plan: "Annual", omitPlan: false }
+  ])("defaults a $label checkout plan to the configured monthly price", async ({ plan, omitPlan }) => {
+    const test = await fixture();
+    const response = await test.post("checkout", plan, omitPlan);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ id: "fake_session", url: "https://provider-fixture.invalid/session" });
+    expect(test.authenticate).toHaveBeenCalledTimes(1);
+    expect(test.getProfile.mock.calls).toEqual([[userId]]);
+    expect(test.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(test.providerCalls).toHaveLength(1);
+    const call = test.providerCalls[0];
+    expect(call.path).toBe("/v1/checkout/sessions");
+    expect(call.form.get("customer")).toBe(customer);
+    expect(call.form.get("metadata[scope_user_id]")).toBe(userId);
+    expect(call.form.get("line_items[0][price]")).toBe(test.deps.stripePriceMonthly);
+    expect(call.form.get("success_url")).toBe(`${baseUrl}/?checkout=success`);
+    expect(call.form.get("cancel_url")).toBe(`${baseUrl}/?checkout=cancelled`);
+    expect(call.form.toString()).not.toContain("attacker");
+  });
+
   it.each([
     { route: "checkout" as const, plan: "monthly" as const },
     { route: "checkout" as const, plan: "annual" as const },

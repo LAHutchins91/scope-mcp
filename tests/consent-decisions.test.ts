@@ -72,6 +72,7 @@ class ElementFixture {
 
 async function fixture(options: {
   signedIn?: boolean;
+  sessionError?: Error;
   missingId?: boolean;
   detailsError?: Error;
   detailsRedirect?: boolean;
@@ -104,7 +105,7 @@ async function fixture(options: {
   const denied = deferred<DecisionResult>();
   const approveAuthorization = vi.fn((_id: string, _options: { skipBrowserRedirect: boolean }) => approved.promise);
   const denyAuthorization = vi.fn((_id: string, _options: { skipBrowserRedirect: boolean }) => denied.promise);
-  const revoked = deferred<{ error?: Error }>();
+  const revocations: Array<ReturnType<typeof deferred<{ error?: Error }>>> = [];
   const listGrants = vi.fn(async () => {
     if (!options.connections) rejectUnexpected("list grants in consent");
     if (options.listError) return { error: options.listError };
@@ -113,17 +114,19 @@ async function fixture(options: {
   });
   const revokeGrant = vi.fn((_input: { clientId: string }) => {
     if (!options.connections) rejectUnexpected("revoke grant in consent");
-    return revoked.promise;
+    const pending = deferred<{ error?: Error }>();
+    revocations.push(pending);
+    return pending.promise;
   });
   const clientName = "<img src=x onerror=unexpected()>";
   const details = {
     client: { name: clientName }, redirect_uri: redirectUrl, scope: "email offline_access",
-    ...(options.detailsRedirect ? { redirect_url: redirectUrl } : {})
+    ...(options.detailsRedirect ? { redirect_url: `${redirectUrl}?provider=details` } : {})
   };
   const getAuthorizationDetails = vi.fn(async (_id: string) => options.detailsError
     ? { error: options.detailsError }
     : { data: details });
-  const getSession = vi.fn(async () => ({ data: { session: options.signedIn === false
+  const getSession = vi.fn(async () => ({ error: options.sessionError, data: { session: options.signedIn === false
     ? null : { user: { email: "owner@example.invalid" } } } }));
   const client = { auth: {
     getSession,
@@ -168,7 +171,7 @@ async function fixture(options: {
   }
   function click(id: string) { return clickElement(element(id)); }
   return { element, click, clickElement, assign, getAuthorizationDetails, approveAuthorization, denyAuthorization,
-    approved, denied, clientName, expectNoDecision, listGrants, revokeGrant, revoked };
+    approved, denied, clientName, expectNoDecision, listGrants, revokeGrant, revocations };
 }
 
 async function settleUntil(observed: () => boolean) {
@@ -183,10 +186,30 @@ async function settleUntil(observed: () => boolean) {
 }
 
 describe("isolated emitted consent decisions", () => {
+  it("stops after a session failure without revealing controls or invoking downstream Auth", async () => {
+    const test = await fixture({ sessionError: new Error("Synthetic session refusal") });
+    expect(test.element("error").textContent).toBe("Synthetic session refusal");
+    expect(test.element("status").textContent).toBe("");
+    for (const id of ["signin", "passwordLogin", "signout", "consent", "connections"]) {
+      expect(test.element(id).hidden, id).toBe(true);
+    }
+    expect(test.element("signin").onclick).toBeUndefined();
+    expect(test.element("signout").onclick).toBeUndefined();
+    expect(test.element("passwordForm").onsubmit).toBeUndefined();
+    expect(test.getAuthorizationDetails).not.toHaveBeenCalled();
+    expect(test.listGrants).not.toHaveBeenCalled();
+    expect(test.revokeGrant).not.toHaveBeenCalled();
+    test.expectNoDecision();
+    expect(test.assign).not.toHaveBeenCalled();
+  });
+
   it("shows sign-in while signed out without fetching details or making a decision", async () => {
     const test = await fixture({ signedIn: false });
     expect(test.element("signin").hidden).toBe(false);
     expect(test.element("passwordLogin").hidden).toBe(false);
+    expect(test.element("signout").hidden).toBe(true);
+    expect(test.element("error").textContent).toBe("");
+    expect(test.element("status").textContent).toBe("Sign in to choose which application can read your approved scope.");
     expect(test.element("consent").hidden).toBe(true);
     expect(test.getAuthorizationDetails).not.toHaveBeenCalled();
     test.expectNoDecision();
@@ -196,6 +219,7 @@ describe("isolated emitted consent decisions", () => {
   it("requires an authorization id before details or decisions", async () => {
     const test = await fixture({ missingId: true });
     expect(test.element("error").textContent).toBe("Open Scope from your assistant to start a new authorization request.");
+    expect(test.element("status").textContent).toBe("");
     expect(test.element("signout").hidden).toBe(false);
     expect(test.element("consent").hidden).toBe(true);
     expect(test.getAuthorizationDetails).not.toHaveBeenCalled();
@@ -206,6 +230,7 @@ describe("isolated emitted consent decisions", () => {
   it("renders current details as text without an implicit approval or denial", async () => {
     const test = await fixture();
     expect(test.getAuthorizationDetails).toHaveBeenCalledExactlyOnceWith(authorizationId);
+    expect(test.element("status").textContent).toBe("Signed in as owner@example.invalid");
     expect(test.element("consent").hidden).toBe(false);
     expect(test.element("client").textContent).toBe(`Connect ${test.clientName}?`);
     expect(test.element("destination").textContent).toBe(`Return address: ${redirectUrl}`);
@@ -218,7 +243,8 @@ describe("isolated emitted consent decisions", () => {
   it("records a provider details redirect without displaying consent or deciding", async () => {
     const test = await fixture({ detailsRedirect: true });
     expect(test.getAuthorizationDetails).toHaveBeenCalledExactlyOnceWith(authorizationId);
-    expect(test.assign).toHaveBeenCalledExactlyOnceWith(redirectUrl);
+    expect(test.assign).toHaveBeenCalledExactlyOnceWith(`${redirectUrl}?provider=details`);
+    expect(test.assign).not.toHaveBeenCalledWith(redirectUrl);
     expect(test.element("consent").hidden).toBe(true);
     test.expectNoDecision();
   });
@@ -227,6 +253,7 @@ describe("isolated emitted consent decisions", () => {
     const test = await fixture({ detailsError: new Error("Synthetic details refusal") });
     expect(test.getAuthorizationDetails).toHaveBeenCalledExactlyOnceWith(authorizationId);
     expect(test.element("error").textContent).toBe("Synthetic details refusal");
+    expect(test.element("status").textContent).toBe("");
     expect(test.element("consent").hidden).toBe(true);
     test.expectNoDecision();
     expect(test.assign).not.toHaveBeenCalled();
@@ -262,6 +289,7 @@ describe("isolated emitted consent decisions", () => {
     (choice === "approve" ? test.approved : test.denied).resolve({ error: new Error("Synthetic decision refusal") });
     await settleUntil(() => !test.element("approve").disabled && !test.element("deny").disabled);
     expect(test.element("error").textContent).toBe("Synthetic decision refusal");
+    expect(test.element("status").textContent).toBe("");
     expect(selected).toHaveBeenCalledExactlyOnceWith(authorizationId, { skipBrowserRedirect: true });
     expect(other).not.toHaveBeenCalled();
     expect(test.assign).not.toHaveBeenCalled();
@@ -292,6 +320,7 @@ function expectConnectionsOnly(test: Awaited<ReturnType<typeof fixture>>) {
 
 function expectTwoGrantRows(test: Awaited<ReturnType<typeof fixture>>) {
   const container = test.element("grants");
+  expect(container.textContent).toBe("");
   expect(container.children).toHaveLength(2);
   const [first, second] = container.children;
   for (const row of [first, second]) {
@@ -352,7 +381,7 @@ describe("isolated emitted connections management", () => {
     expect(test.clickElement(secondButton)).toBe(false);
     expect(test.revokeGrant).toHaveBeenCalledExactlyOnceWith({ clientId: "client-bravo" });
     expect(container.children).toEqual([first, second]);
-    test.revoked.resolve({});
+    test.revocations[0].resolve({});
     await settleUntil(() => container.children.length === 1);
     expect(container.children).toEqual([first]);
     expect(first.parent).toBe(container);
@@ -363,22 +392,29 @@ describe("isolated emitted connections management", () => {
     expectConnectionsOnly(test);
   });
 
-  it("keeps a failed connection visible until a deliberate successful retry", async () => {
+  it("characterizes a successful retry removing the failed connection while its stale error remains", async () => {
     const test = await fixture({ connections: true, grants: grants() });
     const { container, first, second, firstButton, secondButton } = expectTwoGrantRows(test);
     expect(test.clickElement(secondButton)).toBe(true);
-    test.revoked.resolve({ error: new Error("Synthetic revoke refusal") });
+    test.revocations[0].resolve({ error: new Error("Synthetic revoke refusal") });
     await settleUntil(() => !secondButton.disabled);
     expect(test.element("error").textContent).toBe("Synthetic revoke refusal");
     expect(container.children).toEqual([first, second]);
     expect(firstButton.disabled).toBe(false);
     expect(test.revokeGrant).toHaveBeenCalledExactlyOnceWith({ clientId: "client-bravo" });
-    test.revokeGrant.mockResolvedValueOnce({});
     expect(test.clickElement(secondButton)).toBe(true);
+    expect(secondButton.disabled).toBe(true);
+    expect(test.clickElement(secondButton)).toBe(false);
+    expect(test.revocations).toHaveLength(2);
+    expect(test.revocations[1]).not.toBe(test.revocations[0]);
+    expect(container.children).toEqual([first, second]);
+    test.revocations[1].resolve({});
     await settleUntil(() => container.children.length === 1);
     expect(container.children).toEqual([first]);
     expect(second.parent).toBeUndefined();
     expect(firstButton.disabled).toBe(false);
+    // Current behavior only; clearing the stale error is a separate runtime UX fix.
+    expect(test.element("error").textContent).toBe("Synthetic revoke refusal");
     expect(test.revokeGrant.mock.calls).toEqual([[{ clientId: "client-bravo" }], [{ clientId: "client-bravo" }]]);
     expectConnectionsOnly(test);
   });

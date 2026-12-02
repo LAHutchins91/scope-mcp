@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp, type ScopeDeps } from "../src/app.js";
+import { MCP_BROWSER_ORIGINS } from "../src/mcp-clients.js";
 
 const servers: Server[] = [];
 const appOrigin = "https://scope-origin-fixture.invalid";
@@ -61,12 +62,14 @@ function expectCors(response: Response, origin?: string) {
   const vary = (response.headers.get("vary") ?? "").toLowerCase().split(/,\s*/);
   if (origin === undefined) {
     expect(vary).not.toContain("origin");
+    expect(response.headers.get("access-control-max-age")).toBeNull();
     return;
   }
   expect(vary).toContain("origin");
   expect(response.headers.get("access-control-allow-headers")).toBe("Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Last-Event-ID");
   expect(response.headers.get("access-control-allow-methods")).toBe("POST, GET, DELETE, OPTIONS");
   expect(response.headers.get("access-control-expose-headers")).toBe("WWW-Authenticate, Mcp-Session-Id");
+  expect(response.headers.get("access-control-max-age")).toBe("600");
 }
 
 async function publicControl(test: Awaited<ReturnType<typeof fixture>>, method: Method, origin?: string, checkResponseDetails = true) {
@@ -98,6 +101,13 @@ async function publicControl(test: Awaited<ReturnType<typeof fixture>>, method: 
 }
 
 describe("MCP browser origin and method boundary", () => {
+  it("keeps the configured browser origins to the reviewed exact list", () => {
+    expect(MCP_BROWSER_ORIGINS).toEqual([
+      "https://chatgpt.com", "https://chat.openai.com", "https://claude.ai",
+      "https://gemini.google.com", "https://grok.com", "https://cursor.com", "https://www.cursor.com"
+    ]);
+  });
+
   it.each([
     { label: "ChatGPT", origin: "https://chatgpt.com" },
     { label: "legacy ChatGPT", origin: "https://chat.openai.com" },
@@ -126,6 +136,7 @@ describe("MCP browser origin and method boundary", () => {
       expect(denied.status, method).toBe(403);
       expect(await denied.json()).toEqual({ error: "Origin is not allowed." });
       expect(denied.headers.get("access-control-allow-origin")).toBeNull();
+      expect(denied.headers.get("access-control-max-age")).toBeNull();
       expect(denied.headers.get("www-authenticate")).toBeNull();
       test.expectNoProtectedCalls();
     }
@@ -133,6 +144,7 @@ describe("MCP browser origin and method boundary", () => {
     expect(privateDenied.status).toBe(403);
     expect(await privateDenied.json()).toEqual({ error: "Origin is not allowed." });
     expect(privateDenied.headers.get("access-control-allow-origin")).toBeNull();
+    expect(privateDenied.headers.get("access-control-max-age")).toBeNull();
     test.expectNoProtectedCalls();
   });
 
