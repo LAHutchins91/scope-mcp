@@ -81,8 +81,10 @@ ${configured ? `<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@
       var saved=sessionStorage.getItem("scopePluginReturn"); if(!saved) return false;
       sessionStorage.removeItem("scopePluginReturn");
       var pending=JSON.parse(saved);
-      if(!pending||typeof pending.createdAt!=="number"||Date.now()-pending.createdAt>600000) return false;
-      location.assign(pending.id?"/oauth/consent?authorization_id="+encodeURIComponent(pending.id):"/connections");
+      if(!pending||typeof pending.createdAt!=="number"||!Number.isFinite(pending.createdAt)) return false;
+      var age=Date.now()-pending.createdAt;
+      if(age>600000||age < -60000) return false;
+      location.assign(typeof pending.id==="string"&&pending.id?"/oauth/consent?authorization_id="+encodeURIComponent(pending.id):"/connections");
       return true;
     }catch(error){return false}
   }
