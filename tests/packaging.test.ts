@@ -1,11 +1,41 @@
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import express from "express";
 import { describe, expect, it } from "vitest";
 import { SCOPE_VERSION } from "../src/version.js";
+import { installPublicPages } from "../src/public-pages.js";
 
 const read = (file: string) => readFileSync(file, "utf8");
 
 describe("packaging", () => {
-  it("matches the Continuity registry, image, and maintainer list", () => {
+  it.each([
+    ["https://scope-continuity2.vercel.app", "https://scope-continuity2.vercel.app/mcp"],
+    ["https://scope-continuity2.vercel.app/", "https://scope-continuity2.vercel.app/mcp"],
+    // Synthetic test origin only; H1 has not selected a future production host.
+    ["https://scope-test.invalid/", "https://scope-test.invalid/mcp"],
+    ["http://localhost:3000", "http://localhost:3000/mcp"],
+  ])("renders the configured Grok support address for %s", async (baseUrl, expected) => {
+    const app = express();
+    installPublicPages(app, baseUrl, "", "");
+    const server = createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const response = await fetch(`http://127.0.0.1:${port}/support`);
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toContain(`Paste <code>${expected}</code>`);
+      if (!baseUrl.startsWith("https://scope-continuity2.vercel.app")) {
+        expect(html).not.toContain("https://scope-continuity2.vercel.app/mcp");
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it("matches the Scope registry, image, and maintainer list", () => {
     const glama = JSON.parse(read("glama.json")) as { maintainers: string[] };
     expect(glama.maintainers).toEqual(["LAHutchins91"]);
     const server = JSON.parse(read("server.json")) as {
@@ -16,8 +46,9 @@ describe("packaging", () => {
       remotes: Array<{ type: string; url: string }>;
     };
     expect(server.name).toBe("io.github.LAHutchins91/scope");
-    expect(server.version).toBe(SCOPE_VERSION);
-    expect(server.websiteUrl).toBe("https://scope-continuity2.vercel.app");
+    // The registry publication has its own version; it is not the server runtime version.
+    expect(server.version).toBe("1.0.3");
+    expect(server.websiteUrl).toBe("https://ouroborosapps.com/docs/scope");
     expect(server.icons).toEqual([
       {
         src: "https://scope-continuity2.vercel.app/logo.jpg",
@@ -26,7 +57,7 @@ describe("packaging", () => {
     ]);
     expect(server.remotes).toEqual([{ type: "streamable-http", url: "https://scope-continuity2.vercel.app/mcp" }]);
     const license = read("LICENSE");
-    expect(license.startsWith("MIT License\n")).toBe(true);
+    expect(license).toMatch(/^MIT License\r?\n/);
     expect(license).toContain("Copyright (c) 2026 Lawrence Hutchins");
     expect(readFileSync("logo.jpg").subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))).toBe(true);
     const docker = read("Dockerfile");
