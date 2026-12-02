@@ -8,6 +8,7 @@ const token = "synthetic-access-token-not-a-credential";
 const user = { id: "fixture-user", email: "owner@example.invalid", private: "must-not-return" };
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -43,6 +44,52 @@ function fixture() {
 }
 
 describe("real authentication adapter with isolated Auth responses", () => {
+  it("characterizes the current acceptance of a truthy numeric Auth id", async () => {
+    const test = fixture();
+    test.fetchStub.mockResolvedValueOnce(Response.json({ id: 42, email: user.email, private: "must-not-return" }));
+    // The current adapter checks truthiness, not string type; this is not stricter validation.
+    expect(await authenticateWithSupabase(request(`Bearer ${token}`).req, authBase, anonKey)).toEqual({
+      user: { id: 42, email: user.email }, token
+    });
+    test.expectOneRequest();
+  });
+
+  it("wires a synthetic deadline at 20,000ms and propagates its abort without retry", async () => {
+    vi.useFakeTimers();
+    const test = fixture();
+    const controller = new AbortController();
+    const timeoutError = new DOMException("synthetic clock timeout", "TimeoutError");
+    // Tests adapter wiring and signal handling, not Node's native AbortSignal timer accuracy.
+    test.timeout.mockImplementation((ms) => {
+      setTimeout(() => controller.abort(timeoutError), ms);
+      return controller.signal;
+    });
+    test.fetchStub.mockImplementation((_url, init) => new Promise((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) throw new Error("Expected the adapter's abort signal");
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    }));
+    const settled = vi.fn();
+    // Attach both outcomes before advancing the clock to avoid an unhandled rejection.
+    const observed = authenticateWithSupabase(request(`Bearer ${token}`).req, authBase, anonKey).then(
+      (value) => { settled("resolved"); return { value }; },
+      (error: unknown) => { settled("rejected"); return { error }; }
+    );
+    expect(test.timeout).toHaveBeenCalledExactlyOnceWith(20_000);
+    expect(test.fetchStub).toHaveBeenCalledExactlyOnceWith(`${authBase}/auth/v1/user`, {
+      method: "GET", headers: { apikey: anonKey, Authorization: `Bearer ${token}` }, signal: controller.signal
+    });
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(controller.signal.aborted).toBe(false);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(controller.signal.aborted).toBe(true);
+    expect(await observed).toEqual({ error: timeoutError });
+    expect(settled).toHaveBeenCalledExactlyOnceWith("rejected");
+    expect(test.fetchStub).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("trims the bearer token and returns only the verified id and email", async () => {
     const test = fixture();
     const { req, header } = request(`Bearer   ${token}  `);
@@ -65,6 +112,10 @@ describe("real authentication adapter with isolated Auth responses", () => {
   it.each([
     { label: "absent authorization", authorization: undefined },
     { label: "Basic scheme", authorization: "Basic synthetic" },
+    { label: "lowercase bearer scheme", authorization: `bearer ${token}` },
+    { label: "uppercase BEARER scheme", authorization: `BEARER ${token}` },
+    { label: "tab instead of bearer space", authorization: `Bearer\t${token}` },
+    { label: "space before bearer scheme", authorization: ` Bearer ${token}` },
     { label: "missing bearer space", authorization: "Bearer" },
     { label: "empty bearer", authorization: "Bearer " },
     { label: "whitespace-only bearer", authorization: "Bearer   " },
@@ -108,6 +159,9 @@ describe("real authentication adapter with isolated Auth responses", () => {
 
   it.each([
     { label: "null user", body: null },
+    { label: "string user", body: "synthetic-user" },
+    { label: "boolean user", body: true },
+    { label: "number user", body: 42 },
     { label: "missing user id", body: { email: user.email } },
     { label: "empty user id", body: { id: "", email: user.email } }
   ])("rejects $label", async ({ body }) => {
