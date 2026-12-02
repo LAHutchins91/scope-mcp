@@ -4,12 +4,12 @@ import crypto from "node:crypto";
 import { mkdtemp } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { Express, Request } from "express";
+import express, { type Express, type Request } from "express";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PRO_REQUIRED, SIGN_IN_REQUIRED } from "../src/access.js";
 import scopeApp, { createApp, type ScopeDeps } from "../src/app.js";
 import { protectedResourceMetadata } from "../src/plugin-auth.js";
-import { createFileScopeStore } from "../src/scope-store.js";
+import { createFileScopeStore, createSupabaseScopeStore, type Engagement, type Profile } from "../src/scope-store.js";
 import { SCOPE_TOOL_NAMES } from "../src/scope-tools.js";
 
 const servers: Server[] = [];
@@ -251,7 +251,7 @@ describe("HTTP MCP", () => {
     const save = vi.spyOn(options.store, "updateProfile").mockRejectedValueOnce(new Error("synthetic-private-store-detail"));
     const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
     const url = await listen(createApp(options));
-    const payload = JSON.stringify({ type, data: { object: {
+    const payload = JSON.stringify({ id: "evt_failure_fixture", type, data: { object: {
       id: "sub_fixture", customer: "cus_fixture", subscription: "sub_fixture", status: "active",
       success_url: `${options.appBaseUrl}/?checkout=success`,
       items: { data: [{ price: options.stripePriceMonthly }] }, metadata: { scope_user_id: "user-1" }
@@ -268,13 +268,106 @@ describe("HTTP MCP", () => {
     const failed = await send(signature);
     expect(failed.status).toBe(503);
     expect(await failed.text()).toBe("Webhook could not be processed");
-    expect(diagnostic.mock.calls).toEqual([["Scope webhook store update failed."]]);
+    expect(diagnostic.mock.calls).toEqual([[`Scope webhook store update failed. event_id=evt_failure_fixture event_type=${type}`]]);
     expect(save).toHaveBeenCalledTimes(1);
     expect((await options.store.getProfile("user-1")).subscriptionStatus).toBe("none");
     const retried = await send(signature);
     expect(retried.status).toBe(200);
     expect(await retried.json()).toEqual({ received: true });
     expect(save).toHaveBeenCalledTimes(2);
+    expect(diagnostic).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([undefined, { private: "payload-detail" }, "evt_bad\nprivate-detail", `evt_${"x".repeat(129)}`])("omits malformed or oversized event IDs from failure diagnostics (%j)", async (id) => {
+    const options = await deps();
+    vi.spyOn(options.store, "updateProfile").mockRejectedValue(new Error("private-store-error"));
+    const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
+    const url = await listen(createApp(options));
+    const payload = JSON.stringify({ id, type: "customer.subscription.updated", data: { object: {
+      id: "sub_private", status: "active", items: { data: [{ price: options.stripePriceMonthly }] },
+      metadata: { scope_user_id: "user-1", private: "private-payload-detail" }
+    } } });
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = crypto.createHmac("sha256", options.stripeWebhookSecret).update(`${timestamp}.${payload}`).digest("hex");
+    const response = await fetch(`${url}/billing/webhook`, {
+      method: "POST", headers: { "content-type": "application/json", "stripe-signature": `t=${timestamp},v1=${signature}` }, body: payload
+    });
+    expect(response.status).toBe(503);
+    expect(await response.text()).toBe("Webhook could not be processed");
+    expect(diagnostic.mock.calls).toEqual([["Scope webhook store update failed. event_id=unavailable event_type=customer.subscription.updated"]]);
+  });
+
+  it.each(["customer.subscription.updated", "checkout.session.completed"])("preserves committed state after a lost save response and signed %s redelivery", async (type) => {
+    // Local HTTP RPC fixture: exercise the real store transport and webhook.
+    // The fixture commits the document, then closes the socket without a response.
+    type Doc = { version: 1; profiles: Record<string, Profile>; engagements: Record<string, Engagement[]>; supportRequests: unknown[] };
+    let row: { doc: Doc; revision: number } | null = null;
+    let dropNextResponse = false;
+    let saves = 0;
+    let commits = 0;
+    const rpc = express();
+    rpc.use(express.json());
+    rpc.post("/rest/v1/rpc/scope_store_load", (_req, res) => { res.json(row); });
+    rpc.post("/rest/v1/rpc/scope_store_save", (req, res) => {
+      saves++;
+      if (req.body.p_id !== "main") { res.status(400).end(); return; }
+      if (req.body.p_expected_revision !== (row?.revision ?? 0)) {
+        res.json({ ok: false, conflict: true }); return;
+      }
+      row = { doc: structuredClone(req.body.p_doc), revision: (row?.revision ?? 0) + 1 };
+      commits++;
+      if (dropNextResponse) { dropNextResponse = false; res.destroy(); return; }
+      res.json({ ok: true, revision: row.revision });
+    });
+    const rpcUrl = await listen(rpc);
+    const newStore = () => createSupabaseScopeStore({ supabaseUrl: rpcUrl, serviceRoleKey: "synthetic-local-key" });
+    const store = newStore();
+    await store.updateProfile("user-1", { subscriptionStatus: "none" });
+    await store.updateProfile("other-user", { subscriptionStatus: "trialing", stripeCustomerId: "cus_unrelated" });
+    await store.createEngagement("user-1", { clientName: "Fixture", title: "Preserved work", currency: "USD" });
+    const snapshot = (): { doc: Doc; revision: number } => structuredClone(row!);
+    const before = snapshot();
+    const expected = structuredClone(before.doc);
+    expected.profiles["user-1"] = {
+      ...expected.profiles["user-1"], stripeCustomerId: "cus_fixture", stripeSubscriptionId: "sub_fixture",
+      ...(type === "customer.subscription.updated" ? {
+        subscriptionStatus: "active", currentPeriodEnd: "2030-01-01T00:00:00.000Z", cancelAtPeriodEnd: false
+      } : {})
+    };
+    saves = 0; commits = 0;
+    const options = await deps();
+    const url = await listen(createApp({ ...options, store }));
+    const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
+    const payload = JSON.stringify({ id: "evt_commit_response_lost", type, data: { object: {
+      id: "sub_fixture", customer: "cus_fixture", subscription: "sub_fixture", status: "active",
+      current_period_end: 1893456000, cancel_at_period_end: false,
+      success_url: `${options.appBaseUrl}/?checkout=success`,
+      items: { data: [{ price: options.stripePriceMonthly }] }, metadata: { scope_user_id: "user-1" }
+    } } });
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = crypto.createHmac("sha256", options.stripeWebhookSecret).update(`${timestamp}.${payload}`).digest("hex");
+    const send = (baseUrl: string) => fetch(`${baseUrl}/billing/webhook`, {
+      method: "POST", headers: { "content-type": "application/json", "stripe-signature": `t=${timestamp},v1=${signature}` }, body: payload
+    });
+    dropNextResponse = true;
+    const failed = await send(url);
+    expect(failed.status).toBe(503);
+    expect(await failed.text()).toBe("Webhook could not be processed");
+    expect(saves).toBe(1); expect(commits).toBe(1);
+    expect(snapshot()).toEqual({ revision: before.revision + 1, doc: expected });
+    expect(diagnostic).toHaveBeenCalledTimes(1);
+
+    // Resend the exact signed event through a fresh app/store instance, so no
+    // in-process memo can masquerade as durable recovery. Profile set repeats;
+    // this proves identical final data, not exactly-once event processing.
+    const retryStore = newStore();
+    const retryUrl = await listen(createApp({ ...options, store: retryStore }));
+    const retry = await send(retryUrl);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual({ received: true });
+    expect(saves).toBe(2); expect(commits).toBe(2);
+    expect(snapshot()).toEqual({ revision: before.revision + 2, doc: expected });
+    expect(await retryStore.getProfile("user-1")).toEqual(expected.profiles["user-1"]);
     expect(diagnostic).toHaveBeenCalledTimes(1);
   });
 
