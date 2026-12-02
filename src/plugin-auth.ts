@@ -52,7 +52,7 @@ try{
  if(!window.supabase) throw new Error("Sign-in could not load. Refresh to try again.");
  var client=window.supabase.createClient(cfg.supabaseUrl,cfg.anonKey);
  var result=await client.auth.getSession();if(result.error) throw result.error;
- el("passwordForm").onsubmit=async function(event){event.preventDefault();var button=this.querySelector("button");button.disabled=true;try{var signed=await client.auth.signInWithPassword({email:el("loginEmail").value,password:el("loginPassword").value});el("loginPassword").value="";if(signed.error) throw new Error("Email sign-in failed. Check the account and try again.");location.reload()}catch(error){fail(error);button.disabled=false}};
+ el("passwordForm").onsubmit=async function(event){event.preventDefault();var button=this.querySelector("button");button.disabled=true;try{var signed=await client.auth.signInWithPassword({email:el("loginEmail").value,password:el("loginPassword").value});el("loginPassword").value="";if(signed.error) throw new Error("Email sign-in failed. Check the account and try again.");location.reload()}catch(error){el("loginPassword").value="";fail(new Error("Email sign-in failed. Check the account and try again."));button.disabled=false}};
  el("signin").onclick=async function(){
    el("signin").disabled=true;
    try{sessionStorage.setItem("scopePluginReturn",JSON.stringify({id:id,createdAt:Date.now()}));var oauth=await client.auth.signInWithOAuth({provider:"google",options:{redirectTo:location.origin+"/"}});if(oauth.error) throw oauth.error}
