@@ -4,6 +4,7 @@ import { createContext, runInContext } from "node:vm";
 import express from "express";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { installPluginAuth } from "../src/plugin-auth.js";
+import { landingPage } from "../src/public-pages.js";
 
 const appBase = "https://consent-app-fixture.invalid";
 const authBase = "https://consent-auth-fixture.invalid";
@@ -87,6 +88,9 @@ async function fixture(options: {
   missingClient?: boolean;
   action?: "oauth" | "password" | "signout";
   storageError?: boolean;
+  sharedStorage?: Map<string, string>;
+  requestId?: string;
+  clock?: number;
   signedIn?: boolean;
   sessionError?: Error;
   missingId?: boolean;
@@ -139,7 +143,7 @@ async function fixture(options: {
   const signInWithPassword = vi.fn((_input: { email: string; password: string }) => pendingAction("password"));
   const signInWithOAuth = vi.fn((_input: { provider: string; options: { redirectTo: string } }) => pendingAction("oauth"));
   const signOut = vi.fn((_input: { scope: string }) => pendingAction("signout"));
-  const storage = new Map<string, string>();
+  const storage = options.sharedStorage ?? new Map<string, string>();
   const setItem = vi.fn((key: string, value: string) => {
     if (options.action !== "oauth") rejectUnexpected("storage write");
     if (options.storageError) throw new Error("Synthetic storage refusal");
@@ -186,7 +190,7 @@ async function fixture(options: {
     if (options.action !== "password" && options.action !== "signout") rejectUnexpected("reload");
   });
   const context = createContext({
-    URLSearchParams, Date: { now: () => fixtureNow },
+    URLSearchParams, Date: { now: () => options.clock ?? fixtureNow },
     document: { getElementById: element, createElement: (tag: string) => {
       if (!options.connections || !["div", "p", "button"].includes(tag)) rejectUnexpected(`create DOM element ${tag}`);
       return new ElementFixture(false, false, tag);
@@ -194,7 +198,7 @@ async function fixture(options: {
     window: options.missingClient ? {} : { supabase: { createClient } },
     location: {
       origin: appBase, pathname: options.connections ? "/connections" : "/oauth/consent",
-      search: options.missingId ? "" : `?${new URLSearchParams({ authorization_id: authorizationId })}`,
+      search: options.missingId ? "" : `?${new URLSearchParams({ authorization_id: options.requestId ?? authorizationId })}`,
       assign, reload
     },
     sessionStorage: { getItem: forbidden("storage read"), setItem, removeItem: forbidden("storage remove") },
@@ -738,5 +742,124 @@ describe("isolated emitted connections management", () => {
     expect(test.element("error").textContent).toBe("");
     expect(test.revokeGrant.mock.calls).toEqual(Array.from({ length: 3 }, () => [{ clientId: "client-bravo" }]));
     expectConnectionsOnly(test);
+  });
+});
+
+async function consumeAfterLaterSignIn(storage: Map<string, string>, clock: number, id: string) {
+  const unexpected: string[] = [];
+  unexpectedByFixture.push(unexpected);
+  function forbidden(operation: string): never {
+    unexpected.push(operation);
+    throw new Error(`Unexpected continuation operation: ${operation}`);
+  }
+  const html = landingPage({ appBaseUrl: appBase, supabaseUrl: authBase, supabaseAnonKey: publicKey });
+  const inline = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)].filter((match) => !/\bsrc\s*=/.test(match[1]));
+  expect(inline).toHaveLength(1);
+  const elements = new Map<string, ElementFixture>();
+  const checkout: ElementFixture[] = [];
+  for (const match of html.slice(0, html.indexOf("<script")).matchAll(/<[a-z][\w-]*\b([^>]*)>/gi)) {
+    const attrs = match[1];
+    const element = new ElementFixture(/\bhidden(?:\s|=|$)/.test(attrs), /\bdisabled(?:\s|=|$)/.test(attrs));
+    const nodeId = /\bid="([^"]+)"/.exec(attrs)?.[1];
+    if (nodeId) elements.set(nodeId, element);
+    if (/\bclass="[^"]*\bcheckout\b/.test(attrs)) checkout.push(element);
+  }
+  expect(checkout).toHaveLength(2);
+  function element(nodeId: string) { return elements.get(nodeId) ?? forbidden(`DOM ${nodeId}`); }
+  type LaterSession = { access_token: string } | null;
+  const initial = deferred<{ data: { session: LaterSession } }>();
+  let callback: ((event: string, session: LaterSession) => void) | undefined;
+  const getSession = vi.fn(() => initial.promise);
+  const onAuthStateChange = vi.fn((next: typeof callback) => { if (callback) forbidden("second callback"); callback = next; });
+  const createClient = vi.fn(() => ({ auth: {
+    getSession, onAuthStateChange,
+    signInWithOAuth: () => forbidden("provider sign-in"), signOut: () => forbidden("provider sign-out"),
+    oauth: new Proxy({}, { get: (_target, key) => forbidden(`OAuth ${String(key)}`) })
+  } }));
+  const getItem = vi.fn((key: string) => { if (key !== "scopePluginReturn") forbidden(`storage get ${key}`); return storage.get(key) ?? null; });
+  const removeItem = vi.fn((key: string) => { if (key !== "scopePluginReturn") forbidden(`storage remove ${key}`); storage.delete(key); });
+  const assign = vi.fn((_url: string) => {});
+  const location = { search: "", assign, reload: () => forbidden("reload") };
+  Object.defineProperty(location, "href", { set: () => forbidden("href") });
+  const context = createContext({ URLSearchParams, Date: { now: () => clock },
+    document: { getElementById: element,
+      querySelectorAll: (selector: string) => selector === ".checkout" ? checkout : forbidden(`selector ${selector}`),
+      createElement: (tag: string) => tag === "button" ? new ElementFixture(false, false, "button") : forbidden(`create ${tag}`) },
+    window: { supabase: { createClient } }, location,
+    sessionStorage: { getItem, removeItem, setItem: () => forbidden("storage write") },
+    fetch: () => forbidden("network fetch")
+  });
+  runInContext(inline[0][2], context, { timeout: 1_000 });
+  initial.resolve({ data: { session: null } });
+  await initial.promise;
+  await Promise.resolve();
+  expect(getSession).toHaveBeenCalledTimes(1);
+  expect(onAuthStateChange).toHaveBeenCalledTimes(1);
+  expect(createClient).toHaveBeenCalledExactlyOnceWith(authBase, publicKey, {
+    auth: { flowType: "implicit", persistSession: true, detectSessionInUrl: true, autoRefreshToken: true }
+  });
+  expect(element("signedOut").hidden).toBe(false);
+  expect(getItem).not.toHaveBeenCalled();
+  expect(assign).not.toHaveBeenCalled();
+  // Explicit later-authentication fixture input; no real provider success is claimed.
+  function emitLater() { if (!callback) throw new Error("Missing actual landing callback"); callback("SIGNED_IN", { access_token: "synthetic-later-session" }); }
+  emitLater();
+  await settleUntil(() => assign.mock.calls.length === 1);
+  expect(assign).toHaveBeenCalledExactlyOnceWith(`/oauth/consent?authorization_id=${encodeURIComponent(id)}`);
+  expect(getItem).toHaveBeenCalledExactlyOnceWith("scopePluginReturn");
+  expect(removeItem).toHaveBeenCalledExactlyOnceWith("scopePluginReturn");
+  expect(getItem.mock.invocationCallOrder[0]).toBeLessThan(removeItem.mock.invocationCallOrder[0]);
+  expect(removeItem.mock.invocationCallOrder[0]).toBeLessThan(assign.mock.invocationCallOrder[0]);
+  expect(storage.has("scopePluginReturn")).toBe(false);
+  expect(unexpected).toEqual([]);
+}
+
+describe("isolated failed provider continuation", () => {
+  async function failProvider(test: Awaited<ReturnType<typeof fixture>>, outcome: "returned" | "rejected") {
+    if (outcome === "returned") test.actionResults[0].resolve({ error: new Error("Synthetic provider refusal") });
+    else test.actionResults[0].reject(new Error("Synthetic provider refusal"));
+    await settleUntil(() => !test.element("signin").disabled);
+    expect(test.element("error").textContent).toBe("Synthetic provider refusal");
+    expect(test.signInWithOAuth).toHaveBeenCalledTimes(1);
+    expect(test.assign).not.toHaveBeenCalled();
+    expect(test.reload).not.toHaveBeenCalled();
+    expectSignedOutNoDownstream(test);
+  }
+  it.each(["returned", "rejected"] as const)("consumes a %s failure's leftover after later authentication", async (outcome) => {
+    const test = await fixture({ signedIn: false, action: "oauth" });
+    expect(test.click("signin")).toBe(true);
+    expect(test.click("signin")).toBe(false);
+    expect(test.actionResults).toHaveLength(1);
+    await failProvider(test, outcome);
+    expect(test.storage.get("scopePluginReturn")).toBe(JSON.stringify({ id: authorizationId, createdAt: fixtureNow }));
+    await consumeAfterLaterSignIn(test.storage, fixtureNow + 600000, authorizationId);
+    expect(test.signInWithOAuth).toHaveBeenCalledTimes(1);
+  });
+  it.each(["returned", "rejected"] as const)("preserves a newer shared-storage intent when the older context reports a %s failure", async (outcome) => {
+    // Two emitted-page contexts share a controlled facade; this is not two ordinary clicks in one page.
+    const storage = new Map<string, string>();
+    const older = await fixture({ signedIn: false, action: "oauth", sharedStorage: storage });
+    expect(older.click("signin")).toBe(true);
+    expect(older.click("signin")).toBe(false);
+    const newerId = "newer request & /?";
+    const newer = await fixture({ signedIn: false, action: "oauth", sharedStorage: storage, requestId: newerId, clock: fixtureNow + 5 });
+    expect(newer.click("signin")).toBe(true);
+    expect(newer.click("signin")).toBe(false);
+    expect(older.actionResults).toHaveLength(1);
+    expect(newer.actionResults).toHaveLength(1);
+    const saved = JSON.stringify({ id: newerId, createdAt: fixtureNow + 5 });
+    expect(storage.get("scopePluginReturn")).toBe(saved);
+    newer.actionResults[0].resolve({});
+    await newer.actionResults[0].promise;
+    await Promise.resolve();
+    await failProvider(older, outcome);
+    expect(storage.get("scopePluginReturn")).toBe(saved);
+    expect(newer.element("signin").disabled).toBe(true);
+    expect(newer.element("error").textContent).toBe("");
+    expect(newer.signInWithOAuth).toHaveBeenCalledExactlyOnceWith({ provider: "google", options: { redirectTo: `${appBase}/` } });
+    expect(newer.assign).not.toHaveBeenCalled();
+    expect(newer.reload).not.toHaveBeenCalled();
+    expectSignedOutNoDownstream(newer);
+    await consumeAfterLaterSignIn(storage, fixtureNow + 100, newerId);
   });
 });
