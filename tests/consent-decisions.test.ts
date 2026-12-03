@@ -652,6 +652,8 @@ describe("isolated emitted connections management", () => {
     expect(second.parent).toBeUndefined();
     expect(test.revokeGrant).toHaveBeenCalledTimes(1);
     expect(test.element("error").textContent).toBe("");
+    // P11: status belongs to this completed operation and its error revision.
+    expect(test.element("status").textContent).toBe("Signed in as owner@example.invalid");
     expectConnectionsOnly(test);
   });
 
@@ -679,6 +681,8 @@ describe("isolated emitted connections management", () => {
     expect(firstButton.disabled).toBe(false);
     expect(test.element("error").textContent).toBe("");
     expect(test.revokeGrant.mock.calls).toEqual([[{ clientId: "client-bravo" }], [{ clientId: "client-bravo" }]]);
+    // P11: status belongs to this completed operation and its error revision.
+    expect(test.element("status").textContent).toBe("Application disconnected.");
     expectConnectionsOnly(test);
   });
 
@@ -706,6 +710,8 @@ describe("isolated emitted connections management", () => {
     expect(test.revokeGrant.mock.calls).toEqual([
       [{ clientId: "client-alpha" }], [{ clientId: "client-alpha" }], [{ clientId: "client-bravo" }]
     ]);
+    // P11: status belongs to this completed operation and its error revision.
+    expect(test.element("status").textContent).toBe("");
     expectConnectionsOnly(test);
   });
 
@@ -725,6 +731,8 @@ describe("isolated emitted connections management", () => {
     expect(firstButton.disabled).toBe(false);
     expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
     expect(test.revokeGrant.mock.calls).toEqual([[{ clientId: "client-alpha" }], [{ clientId: "client-bravo" }]]);
+    // P11: status belongs to this completed operation and its error revision.
+    expect(test.element("status").textContent).toBe("");
     expectConnectionsOnly(test);
   });
 
@@ -749,6 +757,8 @@ describe("isolated emitted connections management", () => {
     expect(firstButton.disabled).toBe(false);
     expect(test.element("error").textContent).toBe("");
     expect(test.revokeGrant.mock.calls).toEqual(Array.from({ length: 3 }, () => [{ clientId: "client-bravo" }]));
+    // P11: status belongs to this completed operation and its error revision.
+    expect(test.element("status").textContent).toBe("Application disconnected.");
     expectConnectionsOnly(test);
   });
 });
@@ -920,6 +930,61 @@ describe("owned consent error messages", () => {
     expect(test.revokeGrant).toHaveBeenCalledExactlyOnceWith({ clientId: "client-bravo" });
     expect(test.assign).not.toHaveBeenCalled();
     expect(test.reload).not.toHaveBeenCalled();
+    expectConnectionsOnly(test);
+  });
+});
+
+describe("owned disconnect recovery status", () => {
+  it("clears a recovered status when another pending row fails later", async () => {
+    const test = await fixture({ connections: true, grants: grants() });
+    const { container, first, second, firstButton, secondButton } = expectTwoGrantRows(test);
+    expect(test.clickElement(firstButton)).toBe(true);
+    test.revocations[0].resolve({ error: new Error("Synthetic initial refusal") });
+    await settleUntil(() => !firstButton.disabled);
+    expect(test.clickElement(firstButton)).toBe(true);
+    expect(test.clickElement(secondButton)).toBe(true);
+    expect(test.revocations).toHaveLength(3);
+    test.revocations[1].resolve({});
+    await settleUntil(() => container.children.length === 1);
+    expect(container.children).toEqual([second]);
+    expect(first.parent).toBeUndefined();
+    expect(test.element("error").textContent).toBe("");
+    expect(test.element("status").textContent).toBe("Application disconnected.");
+    test.revocations[2].resolve({ error: new Error("Synthetic later refusal") });
+    await settleUntil(() => !secondButton.disabled);
+    expect(test.element("status").textContent).toBe("");
+    expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
+    expect(container.children).toEqual([second]);
+    expect(test.revokeGrant.mock.calls).toEqual([
+      [{ clientId: "client-alpha" }], [{ clientId: "client-alpha" }], [{ clientId: "client-bravo" }]
+    ]);
+    expect(test.signOut).not.toHaveBeenCalled();
+    expect(test.reload).not.toHaveBeenCalled();
+    expectConnectionsOnly(test);
+  });
+
+  it("keeps a newer sign-out failure visible when an earlier row retry succeeds", async () => {
+    const test = await fixture({ connections: true, grants: grants(), action: "signout" });
+    const { container, first, second, firstButton } = expectTwoGrantRows(test);
+    expect(test.clickElement(firstButton)).toBe(true);
+    test.revocations[0].resolve({ error: new Error("Synthetic initial refusal") });
+    await settleUntil(() => !firstButton.disabled);
+    expect(test.clickElement(firstButton)).toBe(true);
+    expect(test.click("signout")).toBe(true);
+    expect(test.signOut).toHaveBeenCalledExactlyOnceWith({ scope: "local" });
+    test.actionResults[0].resolve({ error: new Error("Synthetic sign-out refusal") });
+    await settleUntil(() => !test.element("signout").disabled);
+    test.revocations[1].resolve({});
+    await settleUntil(() => container.children.length === 1);
+    expect(container.children).toEqual([second]);
+    expect(first.parent).toBeUndefined();
+    expect(test.element("status").textContent).toBe("");
+    expect(test.element("error").textContent).toBe("Sign-out failed. Please try again.");
+    expect(test.revokeGrant.mock.calls).toEqual([[{ clientId: "client-alpha" }], [{ clientId: "client-alpha" }]]);
+    expect(test.reload).not.toHaveBeenCalled();
+    expect(test.signInWithPassword).not.toHaveBeenCalled();
+    expect(test.signInWithOAuth).not.toHaveBeenCalled();
+    expect(test.setItem).not.toHaveBeenCalled();
     expectConnectionsOnly(test);
   });
 });
