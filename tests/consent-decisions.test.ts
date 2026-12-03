@@ -93,13 +93,16 @@ async function fixture(options: {
   clock?: number;
   signedIn?: boolean;
   sessionError?: Error;
+  sessionRejected?: Error;
   missingId?: boolean;
   detailsError?: Error;
+  detailsRejected?: Error;
   detailsRedirect?: boolean;
   connections?: boolean;
   grants?: GrantFixture[];
   wrappedGrants?: boolean;
   listError?: Error;
+  listRejected?: Error;
 } = {}) {
   const unexpected: string[] = [];
   unexpectedByFixture.push(unexpected);
@@ -156,6 +159,7 @@ async function fixture(options: {
   const revocations: Array<ReturnType<typeof deferred<{ error?: Error }>>> = [];
   const listGrants = vi.fn(async () => {
     if (!options.connections) rejectUnexpected("list grants in consent");
+    if (options.listRejected) throw options.listRejected;
     if (options.listError) return { error: options.listError };
     const grants = options.grants ?? [];
     return { data: options.wrappedGrants ? { grants } : grants };
@@ -171,11 +175,15 @@ async function fixture(options: {
     client: { name: clientName }, redirect_uri: redirectUrl, scope: "email offline_access",
     ...(options.detailsRedirect ? { redirect_url: `${redirectUrl}?provider=details` } : {})
   };
-  const getAuthorizationDetails = vi.fn(async (_id: string) => options.detailsError
-    ? { error: options.detailsError }
-    : { data: details });
-  const getSession = vi.fn(async () => ({ error: options.sessionError, data: { session: options.signedIn === false
-    ? null : { user: { email: "owner@example.invalid" } } } }));
+  const getAuthorizationDetails = vi.fn(async (_id: string) => {
+    if (options.detailsRejected) throw options.detailsRejected;
+    return options.detailsError ? { error: options.detailsError } : { data: details };
+  });
+  const getSession = vi.fn(async () => {
+    if (options.sessionRejected) throw options.sessionRejected;
+    return { error: options.sessionError, data: { session: options.signedIn === false
+      ? null : { user: { email: "owner@example.invalid" } } } };
+  });
   const client = { auth: {
     getSession,
     signInWithPassword, signInWithOAuth, signOut,
@@ -301,7 +309,7 @@ describe("isolated emitted sign-in controls", () => {
       else test.actionResults[0].reject(new Error("Synthetic provider refusal"));
     }
     await settleUntil(() => !test.element("signin").disabled);
-    expect(test.element("error").textContent).toBe(failure === "storage" ? "Synthetic storage refusal" : "Synthetic provider refusal");
+    expect(test.element("error").textContent).toBe("Google sign-in failed. Please try again.");
     expect(test.element("status").textContent).toBe("");
     const saved = JSON.stringify({ id: authorizationId, createdAt: fixtureNow });
     expect(test.setItem).toHaveBeenCalledExactlyOnceWith("scopePluginReturn", saved);
@@ -409,7 +417,7 @@ describe("isolated emitted sign-in controls", () => {
     if (outcome === "rejected") test.actionResults[0].reject(new Error("Synthetic sign-out refusal"));
     else test.actionResults[0].resolve(outcome === "returned" ? { error: new Error("Synthetic sign-out refusal") } : {});
     await settleUntil(() => outcome === "success" ? test.reload.mock.calls.length === 1 : !test.element("signout").disabled);
-    expect(test.element("error").textContent).toBe(outcome === "success" ? "" : "Synthetic sign-out refusal");
+    expect(test.element("error").textContent).toBe(outcome === "success" ? "" : "Sign-out failed. Please try again.");
     expect(test.element("signout").disabled).toBe(outcome === "success");
     expect(test.reload).toHaveBeenCalledTimes(outcome === "success" ? 1 : 0);
     expect(test.signOut).toHaveBeenCalledTimes(1);
@@ -443,7 +451,7 @@ function expectNoSignInEffects(test: Awaited<ReturnType<typeof fixture>>) {
 describe("isolated emitted consent decisions", () => {
   it("stops after a session failure without revealing controls or invoking downstream Auth", async () => {
     const test = await fixture({ sessionError: new Error("Synthetic session refusal") });
-    expect(test.element("error").textContent).toBe("Synthetic session refusal");
+    expect(test.element("error").textContent).toBe("Could not load this page. Please try again.");
     expect(test.element("status").textContent).toBe("");
     for (const id of ["signin", "passwordLogin", "signout", "consent", "connections"]) {
       expect(test.element(id).hidden, id).toBe(true);
@@ -507,7 +515,7 @@ describe("isolated emitted consent decisions", () => {
   it("shows a details failure without deciding or navigating", async () => {
     const test = await fixture({ detailsError: new Error("Synthetic details refusal") });
     expect(test.getAuthorizationDetails).toHaveBeenCalledExactlyOnceWith(authorizationId);
-    expect(test.element("error").textContent).toBe("Synthetic details refusal");
+    expect(test.element("error").textContent).toBe("Could not load this page. Please try again.");
     expect(test.element("status").textContent).toBe("");
     expect(test.element("consent").hidden).toBe(true);
     test.expectNoDecision();
@@ -543,7 +551,7 @@ describe("isolated emitted consent decisions", () => {
     expect(test.click(choice)).toBe(true);
     (choice === "approve" ? test.approved : test.denied).resolve({ error: new Error("Synthetic decision refusal") });
     await settleUntil(() => !test.element("approve").disabled && !test.element("deny").disabled);
-    expect(test.element("error").textContent).toBe("Synthetic decision refusal");
+    expect(test.element("error").textContent).toBe("Could not save your choice. Please try again.");
     expect(test.element("status").textContent).toBe("");
     expect(selected).toHaveBeenCalledExactlyOnceWith(authorizationId, { skipBrowserRedirect: true });
     expect(other).not.toHaveBeenCalled();
@@ -621,7 +629,7 @@ describe("isolated emitted connections management", () => {
   it("shows list failure without fabricating an empty or connected state", async () => {
     const test = await fixture({ connections: true, listError: new Error("Synthetic list refusal") });
     expectConnectionsOnly(test);
-    expect(test.element("error").textContent).toBe("Synthetic list refusal");
+    expect(test.element("error").textContent).toBe("Could not load this page. Please try again.");
     expect(test.element("grants").textContent).toBe("");
     expect(test.element("grants").children).toEqual([]);
     expect(test.revokeGrant).not.toHaveBeenCalled();
@@ -653,7 +661,7 @@ describe("isolated emitted connections management", () => {
     expect(test.clickElement(secondButton)).toBe(true);
     test.revocations[0].resolve({ error: new Error("Synthetic revoke refusal") });
     await settleUntil(() => !secondButton.disabled);
-    expect(test.element("error").textContent).toBe("Synthetic revoke refusal");
+    expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
     expect(container.children).toEqual([first, second]);
     expect(firstButton.disabled).toBe(false);
     expect(test.revokeGrant).toHaveBeenCalledExactlyOnceWith({ clientId: "client-bravo" });
@@ -663,7 +671,7 @@ describe("isolated emitted connections management", () => {
     expect(test.revocations).toHaveLength(2);
     expect(test.revocations[1]).not.toBe(test.revocations[0]);
     expect(container.children).toEqual([first, second]);
-    expect(test.element("error").textContent).toBe("Synthetic revoke refusal");
+    expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
     test.revocations[1].resolve({});
     await settleUntil(() => container.children.length === 1);
     expect(container.children).toEqual([first]);
@@ -680,7 +688,7 @@ describe("isolated emitted connections management", () => {
     expect(test.clickElement(firstButton)).toBe(true);
     test.revocations[0].resolve({ error: new Error("Synthetic alpha refusal") });
     await settleUntil(() => !firstButton.disabled);
-    expect(test.element("error").textContent).toBe("Synthetic alpha refusal");
+    expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
     expect(test.clickElement(firstButton)).toBe(true);
     expect(test.clickElement(secondButton)).toBe(true);
     expect(test.revocations).toHaveLength(3);
@@ -688,13 +696,13 @@ describe("isolated emitted connections management", () => {
     await settleUntil(() => !secondButton.disabled);
     expect(firstButton.disabled).toBe(true);
     expect(container.children).toEqual([first, second]);
-    expect(test.element("error").textContent).toBe("Synthetic newer bravo refusal");
+    expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
     test.revocations[1].resolve({});
     await settleUntil(() => container.children.length === 1);
     expect(container.children).toEqual([second]);
     expect(first.parent).toBeUndefined();
     expect(secondButton.disabled).toBe(false);
-    expect(test.element("error").textContent).toBe("Synthetic newer bravo refusal");
+    expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
     expect(test.revokeGrant.mock.calls).toEqual([
       [{ clientId: "client-alpha" }], [{ clientId: "client-alpha" }], [{ clientId: "client-bravo" }]
     ]);
@@ -709,13 +717,13 @@ describe("isolated emitted connections management", () => {
     await settleUntil(() => !firstButton.disabled);
     expect(test.clickElement(secondButton)).toBe(true);
     expect(container.children).toEqual([first, second]);
-    expect(test.element("error").textContent).toBe("Synthetic alpha refusal");
+    expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
     test.revocations[1].resolve({});
     await settleUntil(() => container.children.length === 1);
     expect(container.children).toEqual([first]);
     expect(second.parent).toBeUndefined();
     expect(firstButton.disabled).toBe(false);
-    expect(test.element("error").textContent).toBe("Synthetic alpha refusal");
+    expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
     expect(test.revokeGrant.mock.calls).toEqual([[{ clientId: "client-alpha" }], [{ clientId: "client-bravo" }]]);
     expectConnectionsOnly(test);
   });
@@ -729,11 +737,11 @@ describe("isolated emitted connections management", () => {
       test.revocations[index].resolve({ error: new Error(message) });
       await settleUntil(() => !secondButton.disabled);
       expect(container.children).toEqual([first, second]);
-      expect(test.element("error").textContent).toBe(message);
+      expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
     }
     expect(test.clickElement(secondButton)).toBe(true);
     expect(test.revocations).toHaveLength(3);
-    expect(test.element("error").textContent).toBe("Synthetic second refusal");
+    expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
     test.revocations[2].resolve({});
     await settleUntil(() => container.children.length === 1);
     expect(container.children).toEqual([first]);
@@ -819,7 +827,7 @@ describe("isolated failed provider continuation", () => {
     if (outcome === "returned") test.actionResults[0].resolve({ error: new Error("Synthetic provider refusal") });
     else test.actionResults[0].reject(new Error("Synthetic provider refusal"));
     await settleUntil(() => !test.element("signin").disabled);
-    expect(test.element("error").textContent).toBe("Synthetic provider refusal");
+    expect(test.element("error").textContent).toBe("Google sign-in failed. Please try again.");
     expect(test.signInWithOAuth).toHaveBeenCalledTimes(1);
     expect(test.assign).not.toHaveBeenCalled();
     expect(test.reload).not.toHaveBeenCalled();
@@ -861,5 +869,57 @@ describe("isolated failed provider continuation", () => {
     expect(newer.reload).not.toHaveBeenCalled();
     expectSignedOutNoDownstream(newer);
     await consumeAfterLaterSignIn(storage, fixtureNow + 100, newerId);
+  });
+});
+
+describe("owned consent error messages", () => {
+  const privateError = () => Object.assign(new Error("PRIVATE_PROVIDER_MESSAGE"), { status: 599, code: "PRIVATE_PROVIDER_CODE" });
+  it.each(["session", "details", "grants"] as const)("hides a rejected %s lookup without downstream success", async (site) => {
+    const error = privateError();
+    const test = await fixture(site === "session" ? { sessionRejected: error }
+      : site === "details" ? { detailsRejected: error } : { connections: true, listRejected: error });
+    expect(test.element("error").textContent).toBe("Could not load this page. Please try again.");
+    expect(test.element("status").textContent).toBe("");
+    expect(test.getSession).toHaveBeenCalledTimes(1);
+    expect(test.getAuthorizationDetails).toHaveBeenCalledTimes(site === "details" ? 1 : 0);
+    expect(test.listGrants).toHaveBeenCalledTimes(site === "grants" ? 1 : 0);
+    expect(test.revokeGrant).not.toHaveBeenCalled();
+    test.expectNoDecision();
+    expect(test.assign).not.toHaveBeenCalled();
+    expect(test.reload).not.toHaveBeenCalled();
+    if (site === "session") {
+      for (const id of ["signin", "passwordLogin", "signout", "consent", "connections"]) expect(test.element(id).hidden).toBe(true);
+    } else if (site === "details") expect(test.element("consent").hidden).toBe(true);
+    else expect(test.element("grants").children).toEqual([]);
+  });
+  it.each(["approve", "deny"] as const)("hides a rejected %s decision and restores both buttons", async (choice) => {
+    const test = await fixture();
+    expect(test.click(choice)).toBe(true);
+    expect(test.element("approve").disabled).toBe(true);
+    expect(test.element("deny").disabled).toBe(true);
+    (choice === "approve" ? test.approved : test.denied).reject(privateError());
+    await settleUntil(() => !test.element("approve").disabled && !test.element("deny").disabled);
+    expect(test.element("error").textContent).toBe("Could not save your choice. Please try again.");
+    const selected = choice === "approve" ? test.approveAuthorization : test.denyAuthorization;
+    const other = choice === "approve" ? test.denyAuthorization : test.approveAuthorization;
+    expect(selected).toHaveBeenCalledExactlyOnceWith(authorizationId, { skipBrowserRedirect: true });
+    expect(other).not.toHaveBeenCalled();
+    expect(test.assign).not.toHaveBeenCalled();
+    expect(test.reload).not.toHaveBeenCalled();
+  });
+  it("hides a rejected disconnect while retaining rows and deliberate retry", async () => {
+    const test = await fixture({ connections: true, grants: grants() });
+    const { container, first, second, secondButton } = expectTwoGrantRows(test);
+    expect(test.clickElement(secondButton)).toBe(true);
+    expect(secondButton.disabled).toBe(true);
+    expect(test.clickElement(secondButton)).toBe(false);
+    test.revocations[0].reject(privateError());
+    await settleUntil(() => !secondButton.disabled);
+    expect(test.element("error").textContent).toBe("Could not disconnect this application. Please try again.");
+    expect(container.children).toEqual([first, second]);
+    expect(test.revokeGrant).toHaveBeenCalledExactlyOnceWith({ clientId: "client-bravo" });
+    expect(test.assign).not.toHaveBeenCalled();
+    expect(test.reload).not.toHaveBeenCalled();
+    expectConnectionsOnly(test);
   });
 });
