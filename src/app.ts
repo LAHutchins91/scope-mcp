@@ -55,7 +55,7 @@ export async function authenticateWithSupabase(req: Request, supabaseUrl: string
   });
   if (!response.ok) throw new Error("Invalid authentication token");
   const user = await response.json() as AuthUser;
-  if (!user?.id) throw new Error("Invalid authentication token");
+  if (typeof user?.id !== "string" || user.id.length === 0) throw new Error("Invalid authentication token");
   return { user: { id: user.id, email: user.email }, token };
 }
 
