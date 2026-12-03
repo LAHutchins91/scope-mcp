@@ -49,11 +49,12 @@ ${configured ? `<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@
   var token="";
   var client=null;
   function el(id){return document.getElementById(id)}
-  function say(text){el("message").textContent=text}
+  var allowedMessages=["Sign-in is not configured on this server yet.","Sign in first, then start a trial.","Checkout completed. Your subscription is being confirmed.","Checkout was cancelled. No changes were made.","Could not load your account. Please try again.","Could not restore sign-in. Please try again.","Google sign-in failed. Please try again.","Unable to start checkout","Something went wrong. Please try again."];
+  function say(text){el("message").textContent=typeof text==="string"&&allowedMessages.indexOf(text)!==-1?text:"Something went wrong. Please try again."}
   async function loadAccount(){
     var response=await fetch("/api/account",{headers:{Authorization:"Bearer "+token}});
     var body=await response.json();
-    if(!response.ok) throw new Error(body.error||"Sign in again.");
+    if(!response.ok) throw new Error("Could not load your account. Please try again.");
     el("email").textContent=body.email||"Signed in";
     el("status").textContent=body.subscriptionStatus==="trialing"?"Scope Pro · Trial in progress":body.subscriptionStatus==="active"?"Scope Pro · Active":"Signed in. Start a ${TRIAL_PERIOD_DAYS}-day trial to use Scope tools.";
     el("account").hidden=false;
@@ -69,9 +70,9 @@ ${configured ? `<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@
       try{
         var response=await fetch("/billing/checkout",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:JSON.stringify({plan:button.getAttribute("data-plan")})});
         var body=await response.json();
-        if(!response.ok) throw new Error(body.error||"Unable to start checkout");
+        if(!response.ok) throw new Error("Unable to start checkout");
         location.href=body.url;
-      }catch(error){say(error.message);button.disabled=false}
+      }catch(error){say("Unable to start checkout");button.disabled=false}
     };
   });
   if(!cfg.url||!cfg.key||!window.supabase){signedOut();return}
@@ -90,15 +91,16 @@ ${configured ? `<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@
   }
   client.auth.onAuthStateChange(function(_event,session){
     token=session&&session.access_token?session.access_token:"";
-    if(token){ if(resumePlugin()) return; loadAccount().catch(function(error){say(error.message)}); }
+    if(token){ if(resumePlugin()) return; loadAccount().catch(function(){say("Could not load your account. Please try again.")}); }
     else signedOut();
   });
   client.auth.getSession().then(function(result){
+    if(result.error){say("Could not restore sign-in. Please try again.");return}
     var session=result.data&&result.data.session;
     token=session&&session.access_token?session.access_token:"";
-    if(token){ if(resumePlugin()) return; return loadAccount(); }
+    if(token){ if(resumePlugin()) return; return loadAccount().catch(function(){say("Could not load your account. Please try again.")}); }
     signedOut();
-  }).catch(function(error){say(error.message)});
+  }).catch(function(){say("Could not restore sign-in. Please try again.")});
   var google=document.createElement("button");
   google.type="button";
   google.textContent="Continue with Google";
@@ -106,10 +108,10 @@ ${configured ? `<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@
   google.onclick=async function(){
     google.disabled=true;
     try{var result=await client.auth.signInWithOAuth({provider:"google",options:{redirectTo:cfg.base+"/"}});if(result.error) throw result.error}
-    catch(error){say(error.message||String(error));google.disabled=false}
+    catch(error){say("Google sign-in failed. Please try again.");google.disabled=false}
   };
   el("signOut").onclick=async function(){await client.auth.signOut();signedOut();location.href="/"};
-  el("refresh").onclick=function(){if(token) loadAccount().catch(function(error){say(error.message)})};
+  el("refresh").onclick=function(){if(token) loadAccount().catch(function(){say("Could not load your account. Please try again.")})};
   var checkout=new URLSearchParams(location.search).get("checkout");
   if(checkout==="success") say("Checkout completed. Your subscription is being confirmed.");
   if(checkout==="cancelled") say("Checkout was cancelled. No changes were made.");

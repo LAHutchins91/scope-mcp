@@ -46,40 +46,41 @@ export function installPluginAuth(app: Express, baseUrl: string, supabaseUrl: st
 var cfg=${config}, id=new URLSearchParams(location.search).get("authorization_id");
 function el(name){return document.getElementById(name)}
 var failureRevision=0;
-function fail(error){el("status").textContent="";el("error").textContent=error.message||String(error);return ++failureRevision}
+var allowedErrors=["OAuth is not configured on this server.","Sign-in could not load. Refresh to try again.","Open Scope from your assistant to start a new authorization request.","Email sign-in failed. Check the account and try again.","Google sign-in failed. Please try again.","Sign-out failed. Please try again.","Could not disconnect this application. Please try again.","Could not save your choice. Please try again.","Could not load this page. Please try again."];
+function fail(message){el("status").textContent="";el("error").textContent=typeof message==="string"&&allowedErrors.indexOf(message)!==-1?message:"Could not load this page. Please try again.";return ++failureRevision}
 try{
- if(!cfg.supabaseUrl||!cfg.anonKey) throw new Error("OAuth is not configured on this server.");
- if(!window.supabase) throw new Error("Sign-in could not load. Refresh to try again.");
+ if(!cfg.supabaseUrl||!cfg.anonKey){fail("OAuth is not configured on this server.");return}
+ if(!window.supabase){fail("Sign-in could not load. Refresh to try again.");return}
  var client=window.supabase.createClient(cfg.supabaseUrl,cfg.anonKey);
  var result=await client.auth.getSession();if(result.error) throw result.error;
- el("passwordForm").onsubmit=async function(event){event.preventDefault();var button=this.querySelector("button");button.disabled=true;try{var signed=await client.auth.signInWithPassword({email:el("loginEmail").value,password:el("loginPassword").value});el("loginPassword").value="";if(signed.error) throw new Error("Email sign-in failed. Check the account and try again.");location.reload()}catch(error){el("loginPassword").value="";fail(new Error("Email sign-in failed. Check the account and try again."));button.disabled=false}};
+ el("passwordForm").onsubmit=async function(event){event.preventDefault();var button=this.querySelector("button");button.disabled=true;try{var signed=await client.auth.signInWithPassword({email:el("loginEmail").value,password:el("loginPassword").value});el("loginPassword").value="";if(signed.error) throw new Error("Email sign-in failed. Check the account and try again.");location.reload()}catch(error){el("loginPassword").value="";fail("Email sign-in failed. Check the account and try again.");button.disabled=false}};
  el("signin").onclick=async function(){
    el("signin").disabled=true;
    try{sessionStorage.setItem("scopePluginReturn",JSON.stringify({id:id,createdAt:Date.now()}));var oauth=await client.auth.signInWithOAuth({provider:"google",options:{redirectTo:location.origin+"/"}});if(oauth.error) throw oauth.error}
-   catch(error){fail(error);el("signin").disabled=false}
+   catch(error){fail("Google sign-in failed. Please try again.");el("signin").disabled=false}
  };
  if(!result.data.session){el("status").textContent="Sign in to choose which application can read your approved scope.";el("signin").hidden=false;el("passwordLogin").hidden=false;return}
  el("status").textContent="Signed in as "+(result.data.session.user.email||"your account");
  el("signout").hidden=false;
- el("signout").onclick=async function(){this.disabled=true;try{var out=await client.auth.signOut({scope:"local"});if(out.error) throw out.error;location.reload()}catch(error){fail(error);this.disabled=false}};
+ el("signout").onclick=async function(){this.disabled=true;try{var out=await client.auth.signOut({scope:"local"});if(out.error) throw out.error;location.reload()}catch(error){fail("Sign-out failed. Please try again.");this.disabled=false}};
  if(location.pathname==="/connections"){
    el("heading").textContent="Connected applications";el("connections").hidden=false;
    var grants=await client.auth.oauth.listGrants();if(grants.error) throw grants.error;
    var rows=Array.isArray(grants.data)?grants.data:(grants.data&&grants.data.grants)||[];
    if(!rows.length) el("grants").textContent="No applications are connected.";
-   rows.forEach(function(grant){var row=document.createElement("div");var title=document.createElement("p");title.textContent=grant.client.name||grant.client.id;row.appendChild(title);var button=document.createElement("button");button.textContent="Disconnect";row.appendChild(button);var lastFailureRevision=0;button.onclick=async function(){button.disabled=true;try{var revoked=await client.auth.oauth.revokeGrant({clientId:grant.client.id});if(revoked.error) throw revoked.error;row.remove();if(lastFailureRevision&&lastFailureRevision===failureRevision){el("error").textContent="";lastFailureRevision=0}}catch(error){lastFailureRevision=fail(error);button.disabled=false}};el("grants").appendChild(row)});
+   rows.forEach(function(grant){var row=document.createElement("div");var title=document.createElement("p");title.textContent=grant.client.name||grant.client.id;row.appendChild(title);var button=document.createElement("button");button.textContent="Disconnect";row.appendChild(button);var lastFailureRevision=0;button.onclick=async function(){button.disabled=true;try{var revoked=await client.auth.oauth.revokeGrant({clientId:grant.client.id});if(revoked.error) throw revoked.error;row.remove();if(lastFailureRevision&&lastFailureRevision===failureRevision){el("error").textContent="";lastFailureRevision=0}}catch(error){lastFailureRevision=fail("Could not disconnect this application. Please try again.");button.disabled=false}};el("grants").appendChild(row)});
    return;
  }
- if(!id) throw new Error("Open Scope from your assistant to start a new authorization request.");
+ if(!id){fail("Open Scope from your assistant to start a new authorization request.");return}
  var details=await client.auth.oauth.getAuthorizationDetails(id);if(details.error) throw details.error;
  if(details.data.redirect_url){location.assign(details.data.redirect_url);return}
  el("client").textContent="Connect "+(details.data.client.name||"this application")+"?";
  el("destination").textContent="Return address: "+details.data.redirect_uri;
  el("scopes").textContent="Requested scopes: "+details.data.scope;
  el("consent").hidden=false;
- async function decide(approved){el("approve").disabled=true;el("deny").disabled=true;try{var decision=await client.auth.oauth[approved?"approveAuthorization":"denyAuthorization"](id,{skipBrowserRedirect:true});if(decision.error) throw decision.error;location.assign(decision.data.redirect_url)}catch(error){fail(error);el("approve").disabled=false;el("deny").disabled=false}}
+ async function decide(approved){el("approve").disabled=true;el("deny").disabled=true;try{var decision=await client.auth.oauth[approved?"approveAuthorization":"denyAuthorization"](id,{skipBrowserRedirect:true});if(decision.error) throw decision.error;location.assign(decision.data.redirect_url)}catch(error){fail("Could not save your choice. Please try again.");el("approve").disabled=false;el("deny").disabled=false}}
  el("approve").onclick=function(){decide(true)};el("deny").onclick=function(){decide(false)};
-}catch(error){fail(error)}
+}catch(error){fail("Could not load this page. Please try again.")}
 })();
 </script></body></html>`);
   });
