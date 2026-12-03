@@ -44,23 +44,19 @@ function fixture() {
 }
 
 describe("real authentication adapter with isolated Auth responses", () => {
-  it("characterizes the current acceptance of a truthy object Auth id", async () => {
+  it("rejects a truthy object Auth id under the non-empty-string policy", async () => {
     const test = fixture();
     test.fetchStub.mockResolvedValueOnce(Response.json({ id: {}, email: user.email, private: "must-not-return" }));
-    // Current truthiness behavior only, not a validated provider id contract.
-    expect(await authenticateWithSupabase(request(`Bearer ${token}`).req, authBase, anonKey)).toEqual({
-      user: { id: {}, email: user.email }, token
-    });
+    // P07 intentionally replaces the prior truthiness-acceptance characterization.
+    await expect(authenticateWithSupabase(request(`Bearer ${token}`).req, authBase, anonKey)).rejects.toThrow("Invalid authentication token");
     test.expectOneRequest();
   });
 
-  it("characterizes the current acceptance of a truthy numeric Auth id", async () => {
+  it("rejects a truthy numeric Auth id under the non-empty-string policy", async () => {
     const test = fixture();
     test.fetchStub.mockResolvedValueOnce(Response.json({ id: 42, email: user.email, private: "must-not-return" }));
-    // The current adapter checks truthiness, not string type; this is not stricter validation.
-    expect(await authenticateWithSupabase(request(`Bearer ${token}`).req, authBase, anonKey)).toEqual({
-      user: { id: 42, email: user.email }, token
-    });
+    // P07 intentionally replaces the prior truthiness-acceptance characterization.
+    await expect(authenticateWithSupabase(request(`Bearer ${token}`).req, authBase, anonKey)).rejects.toThrow("Invalid authentication token");
     test.expectOneRequest();
   });
 
@@ -181,6 +177,31 @@ describe("real authentication adapter with isolated Auth responses", () => {
     await test.validControl();
     test.fetchStub.mockResolvedValueOnce(Response.json(body));
     await expect(authenticateWithSupabase(request(`Bearer ${token}`).req, authBase, anonKey)).rejects.toThrow("Invalid authentication token");
+    test.expectOneRequest();
+  });
+});
+
+describe("non-empty-string Auth user IDs", () => {
+  it.each([
+    { label: "null", id: null },
+    { label: "false", id: false },
+    { label: "true", id: true },
+    { label: "empty array", id: [] },
+    { label: "non-empty array", id: ["synthetic-user"] }
+  ])("refuses a $label ID without coercion", async ({ id }) => {
+    const test = fixture();
+    await test.validControl();
+    test.fetchStub.mockResolvedValueOnce(Response.json({ id, email: user.email }));
+    await expect(authenticateWithSupabase(request(`Bearer ${token}`).req, authBase, anonKey)).rejects.toThrow("Invalid authentication token");
+    test.expectOneRequest();
+  });
+
+  it("preserves a non-empty whitespace string without introducing a trim or format rule", async () => {
+    const test = fixture();
+    test.fetchStub.mockResolvedValueOnce(Response.json({ id: " ", email: user.email, private: "must-not-return" }));
+    expect(await authenticateWithSupabase(request(`Bearer ${token}`).req, authBase, anonKey)).toEqual({
+      user: { id: " ", email: user.email }, token
+    });
     test.expectOneRequest();
   });
 });
