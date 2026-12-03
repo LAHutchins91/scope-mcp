@@ -172,8 +172,14 @@ export function createApp(deps: ScopeDeps): Express {
   });
 
   app.get("/api/account", async (req, res) => {
+    let user: AuthUser;
     try {
-      const { user } = await deps.authenticate(req);
+      const authenticated = await deps.authenticate(req);
+      user = authenticated.user;
+    } catch {
+      return res.status(401).json({ error: "Sign in to Scope." });
+    }
+    try {
       const profile = await deps.store.getProfile(user.id);
       res.json({
         email: user.email ?? null,
@@ -181,7 +187,7 @@ export function createApp(deps: ScopeDeps): Express {
         access: hasScopeAccess(profile.subscriptionStatus)
       });
     } catch {
-      res.status(401).json({ error: "Sign in to Scope." });
+      res.status(503).json({ error: "Could not load your account. Please try again." });
     }
   });
 

@@ -212,3 +212,25 @@ describe("owned landing error messages", () => {
     expect(test.fetchMock).not.toHaveBeenCalled();
   });
 });
+
+describe("account HTTP 503 consumers", () => {
+  it.each(["initial", "callback", "refresh"] as const)("shows the owned account message for %s without sign-in error or redirect", async (site) => {
+    const test = fixture({ allowAccount: true });
+    await test.resolveInitial(site === "callback" ? null : { access_token: token });
+    if (site === "callback") test.emit({ access_token: token });
+    await until(() => test.requests.length === 1);
+    if (site === "refresh") {
+      await test.completeAccount(0);
+      expect(test.click(test.element("refresh"))).toBe(true);
+      expect(test.requests).toHaveLength(2);
+    }
+    const index = site === "refresh" ? 1 : 0;
+    test.requests[index].resolve({ ok: false, status: 503, json: async () => ({ error: "PRIVATE_503_BODY", code: "PRIVATE_CODE" }) });
+    await until(() => test.element("message").textContent !== "");
+    expect(test.element("message").textContent).toBe("Could not load your account. Please try again.");
+    expect(test.element("account").hidden).toBe(site !== "refresh");
+    expect(test.fetchMock).toHaveBeenCalledTimes(index + 1);
+    expect(test.assign).not.toHaveBeenCalled();
+    expect(test.signInWithOAuth).not.toHaveBeenCalled();
+  });
+});

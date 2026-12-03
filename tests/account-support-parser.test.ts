@@ -141,10 +141,10 @@ describe("isolated account responses", () => {
     expect(test.addSupportRequest).not.toHaveBeenCalled();
   });
 
-  it("characterizes the current 401 response for profile lookup failure", async () => {
+  it("reports authenticated profile failure as an owned account outage", async () => {
     const test = await fixture({ profileFailure: true });
-    // Current behavior: profile/store errors share the sign-in response, not a 503.
-    await expectResponse(await test.account(), 401, { error: "Sign in to Scope." });
+    // P09 intentionally replaces the prior conflated 401 sign-in characterization.
+    await expectResponse(await test.account(), 503, { error: "Could not load your account. Please try again." });
     expect(test.authenticate).toHaveBeenCalledTimes(1);
     expect(test.getProfile).toHaveBeenCalledExactlyOnceWith(ownerId);
     expect(test.addSupportRequest).not.toHaveBeenCalled();
@@ -266,5 +266,32 @@ describe("isolated JSON parser boundaries", () => {
     await expectResponse(await test.rawSupport(body), 413, parseError);
     expect(test.addSupportRequest).not.toHaveBeenCalled();
     test.expectNoAccountWork();
+  });
+});
+
+describe("separate account authentication and store failures", () => {
+  it("allows a later authenticated request to succeed after the store recovers", async () => {
+    const test = await fixture();
+    test.getProfile.mockRejectedValueOnce(new Error("private-store-failure"));
+    await expectResponse(await test.account(), 503, { error: "Could not load your account. Please try again." });
+    expect(test.authenticate).toHaveBeenCalledTimes(1);
+    expect(test.getProfile).toHaveBeenCalledExactlyOnceWith(ownerId);
+    await expectResponse(await test.account(), 200, { email: ownerEmail, subscriptionStatus: "active", access: true });
+    expect(test.authenticate).toHaveBeenCalledTimes(2);
+    expect(test.getProfile.mock.calls).toEqual([[ownerId], [ownerId]]);
+    expect(test.addSupportRequest).not.toHaveBeenCalled();
+    expect(test.validateClaims).not.toHaveBeenCalled();
+    expect(test.fetchImpl).not.toHaveBeenCalled();
+  });
+  it("still refuses later authentication before any extra profile work", async () => {
+    const test = await fixture();
+    await expectResponse(await test.account(), 200, { email: ownerEmail, subscriptionStatus: "active", access: true });
+    test.authenticate.mockRejectedValueOnce(new Error("private-auth-failure"));
+    await expectResponse(await test.account(), 401, { error: "Sign in to Scope." });
+    expect(test.authenticate).toHaveBeenCalledTimes(2);
+    expect(test.getProfile).toHaveBeenCalledExactlyOnceWith(ownerId);
+    expect(test.addSupportRequest).not.toHaveBeenCalled();
+    expect(test.validateClaims).not.toHaveBeenCalled();
+    expect(test.fetchImpl).not.toHaveBeenCalled();
   });
 });
