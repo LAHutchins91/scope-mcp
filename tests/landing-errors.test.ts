@@ -234,3 +234,56 @@ describe("account HTTP 503 consumers", () => {
     expect(test.signInWithOAuth).not.toHaveBeenCalled();
   });
 });
+
+describe("account JSON decode failures", () => {
+  for (const site of ["initial", "callback", "refresh"] as const) {
+    it.each([true, false])(`keeps an owned account error after ${site} JSON rejection with HTTP ok=%s`, async (ok) => {
+      const test = fixture({ allowAccount: true });
+      await test.resolveInitial(site === "callback" ? null : { access_token: token });
+      if (site === "callback") test.emit({ access_token: token });
+      await until(() => test.requests.length === 1);
+      if (site === "refresh") {
+        await test.completeAccount(0);
+        expect(test.click(test.element("refresh"))).toBe(true);
+        expect(test.requests).toHaveLength(2);
+      }
+      const index = site === "refresh" ? 1 : 0;
+      const snapshot = () => ({
+        accountHidden: test.element("account").hidden,
+        signedOutHidden: test.element("signedOut").hidden,
+        plansHidden: test.element("plans").hidden,
+        email: test.element("email").textContent,
+        status: test.element("status").textContent
+      });
+      const unchanged = snapshot();
+      expect(unchanged.accountHidden).toBe(site !== "refresh");
+      const storageReads = test.getItem.mock.calls.length;
+      const body = deferred<unknown>();
+      const json = vi.fn(() => body.promise);
+      test.requests[index].resolve({ ok, status: ok ? 200 : 503, json });
+      await until(() => json.mock.calls.length === 1);
+      expect(json).toHaveBeenCalledExactlyOnceWith();
+      expect(body.settled).toBe(false);
+      expect(test.element("message").textContent).toBe("");
+      expect(snapshot()).toEqual(unchanged);
+      expect(test.fetchMock).toHaveBeenCalledTimes(index + 1);
+      expect(test.assign).not.toHaveBeenCalled();
+      expect(test.signInWithOAuth).not.toHaveBeenCalled();
+
+      body.reject(privateError());
+      await until(() => test.element("message").textContent !== "");
+      expect(body.settled).toBe(true);
+      expect(json).toHaveBeenCalledExactlyOnceWith();
+      expect(test.element("message").textContent).toBe("Could not load your account. Please try again.");
+      expect(snapshot()).toEqual(unchanged);
+      expect(test.fetchMock).toHaveBeenCalledTimes(index + 1);
+      expect(test.requests).toHaveLength(index + 1);
+      expect(test.requests.every((request) => request.settled)).toBe(true);
+      expect(test.getItem).toHaveBeenCalledTimes(storageReads);
+      expect(test.assign).not.toHaveBeenCalled();
+      expect(test.signInWithOAuth).not.toHaveBeenCalled();
+      // Existing fixture teardown rejects any sign-out, reload, href, storage
+      // write/removal, unlisted request, HTML insertion or unsettled request.
+    });
+  }
+});
