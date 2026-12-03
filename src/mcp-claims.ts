@@ -14,6 +14,7 @@ export function validateMcpClaims(
   } catch {
     throw new Error("Invalid connection");
   }
+  if (claims == null) throw new Error("Invalid connection");
   const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
   const scope = typeof claims.scope === "string" ? claims.scope.split(" ") : [];
   if (

@@ -22,12 +22,13 @@ function validate(value: string) {
 }
 
 describe("MCP claims", () => {
-  it("characterizes the current TypeError for a decoded null claims payload", () => {
+  it("refuses decoded null claims with the existing controlled connection error", () => {
     const claims = validClaims();
     expect(validate(token(claims))).toEqual(claims);
     const nullPayload = `aaa.${Buffer.from("null").toString("base64url")}.ccc`;
-    // Current behavior only; normalizing this to a friendly error needs a runtime change.
-    expect(() => validate(nullPayload)).toThrow(TypeError);
+    // P08 intentionally replaces the prior TypeError characterization.
+    expect(() => validate(nullPayload)).toThrow("Invalid connection");
+    expect(() => validate(nullPayload)).not.toThrow(TypeError);
   });
 
   it("accepts an authenticated token for this resource", () => {
@@ -77,5 +78,22 @@ describe("MCP claims", () => {
     const valid = token(claims);
     expect(validate(valid)).toEqual(claims);
     expect(() => validate(malformed(valid))).toThrow("Invalid connection");
+  });
+});
+
+describe("non-null decoded claims preserve their existing refusal", () => {
+  it.each([
+    { label: "empty object", payload: {} },
+    { label: "false", payload: false },
+    { label: "zero", payload: 0 },
+    { label: "empty string", payload: "" },
+    { label: "non-empty string", payload: "synthetic-claims" },
+    { label: "empty array", payload: [] }
+  ])("keeps the binding refusal for a $label payload", ({ payload }) => {
+    const control = validClaims();
+    expect(validate(token(control))).toEqual(control);
+    const encoded = `aaa.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.ccc`;
+    expect(() => validate(encoded)).toThrow("Reconnect Scope");
+    expect(() => validate(encoded)).not.toThrow(TypeError);
   });
 });
