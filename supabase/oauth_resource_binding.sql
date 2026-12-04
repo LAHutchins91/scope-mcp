@@ -37,7 +37,7 @@ begin
   if resource is null and event->>'authentication_method' = 'oauth_provider/authorization_code' then
     -- Native Supabase checks code, client, redirect URI, PKCE, and resource before invoking this hook.
     -- Reject ambiguous outstanding grants to another resource rather than guess one.
-    select count(*) > 0 and bool_and(a.resource = 'https://scope-continuity2.vercel.app/mcp')
+    select count(*) > 0 and bool_and(a.resource = 'https://scope.ouroborosapps.com/mcp')
       into matching
       from auth.oauth_authorizations a
      where a.client_id = cid::uuid
@@ -45,7 +45,7 @@ begin
        and a.status::text = 'approved'
        and a.expires_at > now();
     if matching then
-      resource := 'https://scope-continuity2.vercel.app/mcp';
+      resource := 'https://scope.ouroborosapps.com/mcp';
       insert into scope_private.oauth_resources (session_id, resource)
       values (sid, resource)
       on conflict do nothing;
@@ -80,7 +80,7 @@ as $fn$
        and (s.not_after is null or s.not_after > now())
        and c.revoked_at is null
        and 'email' = any (string_to_array(coalesce(s.scopes, ''), ' '))
-       and r.resource = 'https://scope-continuity2.vercel.app/mcp'
+       and r.resource = 'https://scope.ouroborosapps.com/mcp'
   );
 $fn$;
 

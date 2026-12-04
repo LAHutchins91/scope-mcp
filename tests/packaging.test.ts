@@ -10,8 +10,8 @@ const read = (file: string) => readFileSync(file, "utf8");
 
 describe("packaging", () => {
   it.each([
-    ["https://scope-continuity2.vercel.app", "https://scope-continuity2.vercel.app/mcp"],
-    ["https://scope-continuity2.vercel.app/", "https://scope-continuity2.vercel.app/mcp"],
+    ["https://scope.ouroborosapps.com", "https://scope.ouroborosapps.com/mcp"],
+    ["https://scope.ouroborosapps.com/", "https://scope.ouroborosapps.com/mcp"],
     // Synthetic test origin only; H1 has not selected a future production host.
     ["https://scope-test.invalid/", "https://scope-test.invalid/mcp"],
     ["http://localhost:3000", "http://localhost:3000/mcp"],
@@ -28,8 +28,8 @@ describe("packaging", () => {
       expect(response.status).toBe(200);
       const html = await response.text();
       expect(html).toContain(`Paste <code>${expected}</code>`);
-      if (!baseUrl.startsWith("https://scope-continuity2.vercel.app")) {
-        expect(html).not.toContain("https://scope-continuity2.vercel.app/mcp");
+      if (!baseUrl.startsWith("https://scope.ouroborosapps.com")) {
+        expect(html).not.toContain("https://scope.ouroborosapps.com/mcp");
       }
     } finally {
       server.closeAllConnections();
@@ -49,15 +49,15 @@ describe("packaging", () => {
     };
     expect(server.name).toBe("io.github.LAHutchins91/scope");
     // The registry publication has its own version; it is not the server runtime version.
-    expect(server.version).toBe("1.0.3");
+    expect(server.version).toBe("1.0.4");
     expect(server.websiteUrl).toBe("https://ouroborosapps.com/docs/scope");
     expect(server.icons).toEqual([
       {
-        src: "https://scope-continuity2.vercel.app/logo.jpg",
+        src: "https://raw.githubusercontent.com/LAHutchins91/scope-mcp/main/logo.jpg",
         mimeType: "image/jpeg",
       },
     ]);
-    expect(server.remotes).toEqual([{ type: "streamable-http", url: "https://scope-continuity2.vercel.app/mcp" }]);
+    expect(server.remotes).toEqual([{ type: "streamable-http", url: "https://scope.ouroborosapps.com/mcp" }]);
     const license = read("LICENSE");
     expect(license).toMatch(/^MIT License\r?\n/);
     expect(license).toContain("Copyright (c) 2026 Lawrence Hutchins");
